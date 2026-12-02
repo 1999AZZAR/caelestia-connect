@@ -148,11 +148,11 @@ async fn set(args: &[&str]) -> bool {
     .is_ok_and(|result| result.is_ok_and(|status| status.success()))
 }
 
-async fn set_mute(name: &str, muted: bool) -> bool {
+pub(crate) async fn set_mute(name: &str, muted: bool) -> bool {
     set(&["set-sink-mute", name, if muted { "1" } else { "0" }]).await
 }
 
-async fn read_sinks() -> Result<Sinks> {
+pub(crate) async fn read_sinks() -> Result<Sinks> {
     let (sinks, default) = tokio::join!(
         read(&["-f", "json", "list", "sinks"], 512 * 1024),
         read(&["get-default-sink"], 1024)

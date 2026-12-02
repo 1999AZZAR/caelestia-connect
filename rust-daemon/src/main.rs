@@ -4,6 +4,7 @@ mod clipboard;
 mod commands;
 mod config;
 mod desktop;
+mod findthisdevice;
 mod idle;
 mod ipc;
 mod lan;
@@ -158,6 +159,7 @@ async fn main() -> Result<()> {
         _ = state.expire_pairings() => Ok(()),
         _ = state.report_battery() => Ok(()),
         _ = state.run_clipboard() => Ok(()),
+        _ = clipboard::run(state.clone()) => Ok(()),
         _ = state.expire_idle_media() => Ok(()),
         _ = media::run_exports(&state) => Ok(()),
         _ = media::local::run(&state, media_requests) => Ok(()),

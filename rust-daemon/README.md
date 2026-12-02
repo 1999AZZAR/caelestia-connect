@@ -28,7 +28,7 @@ python3 tools/run_rust_preview.py
 
 Open KDE Connect on your phone and pair with **Caelestia Rust Preview**, or the name you saved in Preferences. Use **Search for devices** or **Add device by IP** in the preview if needed. The preview uses its own profile at `~/.config/caelestia-connect-rust-preview` by default. It keeps saved pairings, the device name, manual IPs, download locations, and feature switches across restarts. The installed app can run alongside it.
 
-Received files go to Downloads by default. Use **Preferences → Received files** to choose the default folder, or **Settings → Features → Share and receive** for a per-device destination. Completed downloads can be opened from the transfer list. Failed or cancelled downloads leave existing files intact. Clipboard text requires `wl-copy` and `wl-paste` on Wayland, or `xclip` on X11. Use **Send clipboard** to send the current clipboard text.
+Received files go to Downloads by default. Use **Preferences → Received files** to choose the default folder, or **Settings → Features → Share and receive** for a per-device destination. Completed downloads can be opened from the transfer list. Failed or cancelled downloads leave existing files intact. Clipboard text syncs automatically in both directions when the clipboard plugin is enabled for a device. **Automatically share the clipboard from this computer** can be turned off per device in **Settings → Features**, and **Include passwords** controls selections marked by a password manager on Wayland. On reconnect the newer clipboard wins through the connect handshake. Received clipboard files and images are placed on the desktop clipboard. Copying requires `wl-copy` and `wl-paste` on Wayland, or `xclip` on X11; Wayland uses the password-manager hint, and X11 polls for changes. **Send clipboard** still sends the current text on demand.
 
 When the phone reports a media session, its track, album art, and playback controls appear on the device overview. The same player is available in desktop media widgets that support MPRIS. To change either desktop export or idle-player visibility, open **Settings → Features → Multimedia controls** for that device.
 
@@ -42,13 +42,15 @@ The Messages page reuses the existing SMS history, vCard contacts, and attachmen
 
 The Notifications page shows phone notifications and supports actions, replies, and dismissal. Device settings control desktop popups and copying verification codes when you choose the corresponding notification action. Incoming calls show on the overview and offer **Mute call** in the desktop popup. The call handler uses the name supplied by the phone, then checks that device's synced contacts, then shows the phone number. Incoming and missed call popups show the contact photo when the phone supplies a supported thumbnail.
 
+**Battery monitor** shows the phone charge in the overview and the tray, requests a fresh reading from peers that offer it, and keeps the last reading through brief reconnects. When the phone reports a low battery while discharging, the desktop shows one alert until the phone charges or recovers above 20%. **Find this device** rings this computer when the phone asks, unmutes `pactl` outputs for the duration and restores the muted ones afterwards. Choose a custom sound in **Settings → Features → Find this device**, or use the default system ringtone. Stop ringing from the overview, the notification's **Stop** button, or another request from the phone.
+
 **Pause media during calls** can pause MPRIS players, mute system audio through `pactl`, and restore both when the call ends. **Prevent screensaver** is off by default and stays active only while an enabled device is connected. It uses Caelestia’s idle inhibitor when available, then tries the desktop ScreenSaver service or logind.
 
 **Run commands** keeps the predefined commands under **Settings → Features**. Paired devices trigger these commands by ID and can receive output and exit status. The daemon runs up to four commands at a time and stops each after two minutes. **Remote commands** shows commands offered by the peer on the device overview.
 
 Rust starts scrcpy for **Mirror screen** and **Phone camera** in the existing GTK app. Pair the phone in Caelestia Connect and authorize USB or wireless debugging. Screen power controls keep the mirroring session open, including when scrcpy creates a virtual display. The camera preview follows phone rotation and uses the saved front or rear camera setting. These controls also work over USB when the paired phone is offline in Caelestia Connect.
 
-The Python daemon still provides Bluetooth data transport, automatic and file clipboard sync, sending desktop notifications to the phone, SFTP browsing, remote input and presentation controls, device locking and desktop ringing, the system-wide virtual webcam, and virtual monitors.
+The Python daemon still provides Bluetooth data transport, sending desktop notifications to the phone, SFTP browsing, remote input and presentation controls, device locking, the system-wide virtual webcam, and virtual monitors.
 
 ## Install the Rust user service
 

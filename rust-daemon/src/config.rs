@@ -72,6 +72,9 @@ pub struct Trusted {
     plugins: BTreeMap<String, bool>,
     pub share_directory: String,
     pub share_open_urls: bool,
+    pub clipboard_auto_share: bool,
+    pub clipboard_send_password: bool,
+    pub ringtone: String,
     pub media_hide_idle: bool,
     pub media_export: bool,
     pub phone_audio_address: String,
@@ -320,6 +323,7 @@ impl Config {
                 SHARE,
                 BATTERY,
                 CONNECTIVITY,
+                RING,
                 crate::audio::INFO,
                 crate::commands::LIST,
                 crate::commands::REQUEST,
@@ -385,10 +389,26 @@ impl Config {
                     .as_array_mut()
                     .unwrap()
                     .push(json!(TEXT));
+                body["incomingCapabilities"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!(crate::clipboard::CONNECT));
+                body["incomingCapabilities"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!(crate::clipboard::FILE));
                 body["outgoingCapabilities"]
                     .as_array_mut()
                     .unwrap()
                     .push(json!(TEXT));
+                body["outgoingCapabilities"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!(crate::clipboard::CONNECT));
+                body["outgoingCapabilities"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!(crate::clipboard::FILE));
             }
         }
         body
@@ -563,6 +583,25 @@ impl TrustStore {
                 .and_then(|s| s.get("openUrls"))
                 .and_then(Value::as_bool)
                 .unwrap_or(true),
+            ringtone: device
+                .plugin_settings
+                .get(crate::findthisdevice::PLUGIN)
+                .and_then(|settings| settings.get("ringtone"))
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .unwrap_or_default(),
+            clipboard_auto_share: device
+                .plugin_settings
+                .get("clipboard")
+                .and_then(|settings| settings.get("autoShare"))
+                .and_then(Value::as_bool)
+                .unwrap_or(true),
+            clipboard_send_password: device
+                .plugin_settings
+                .get("clipboard")
+                .and_then(|settings| settings.get("sendPassword"))
+                .and_then(Value::as_bool)
+                .unwrap_or(true),
             media_hide_idle: device
                 .plugin_settings
                 .get(media::PLUGIN)
@@ -653,6 +692,15 @@ impl TrustStore {
                 entry.share_directory = value.as_str().unwrap_or_default().to_owned()
             }
             ("share", "openUrls") => entry.share_open_urls = value.as_bool().unwrap_or(false),
+            (crate::findthisdevice::PLUGIN, "ringtone") => {
+                entry.ringtone = value.as_str().unwrap_or_default().to_owned()
+            }
+            ("clipboard", "autoShare") => {
+                entry.clipboard_auto_share = value.as_bool().unwrap_or(true)
+            }
+            ("clipboard", "sendPassword") => {
+                entry.clipboard_send_password = value.as_bool().unwrap_or(true)
+            }
             (media::PLUGIN, "hideIdle") => entry.media_hide_idle = value.as_bool().unwrap_or(true),
             (media::PLUGIN, "exportMpris") => entry.media_export = value.as_bool().unwrap_or(true),
             (crate::notifications::PLUGIN, "showPopups") => {

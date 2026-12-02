@@ -1,8 +1,12 @@
 use crate::wire::Packet;
-use dbus::{arg::PropMap, blocking::Connection};
+use dbus::{Message, arg::PropMap, blocking::Connection, message::MatchRule};
 use serde_json::{Value, json};
-use std::{fs, path::Path, time::Duration};
-use tokio::sync::Semaphore;
+use std::{
+    fs,
+    path::Path,
+    time::{Duration, Instant},
+};
+use tokio::sync::{Semaphore, watch};
 
 pub const BATTERY: &str = "kdeconnect.battery";
 pub const BATTERY_REQUEST: &str = "kdeconnect.battery.request";
@@ -11,6 +15,15 @@ pub const CONNECTIVITY: &str = "kdeconnect.connectivity_report";
 pub const RING: &str = "kdeconnect.findmyphone.request";
 
 static NOTIFICATIONS: Semaphore = Semaphore::const_new(4);
+
+fn escape(text: &str) -> String {
+    text.chars()
+        .take(500)
+        .collect::<String>()
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
 
 pub fn notify(title: String, text: String, icon: &'static str) {
     let Ok(permit) = NOTIFICATIONS.try_acquire() else {
@@ -24,13 +37,6 @@ pub fn notify(title: String, text: String, icon: &'static str) {
                 "/org/freedesktop/Notifications",
                 Duration::from_secs(3),
             );
-            let body = text
-                .chars()
-                .take(500)
-                .collect::<String>()
-                .replace('&', "&amp;")
-                .replace('<', "&lt;")
-                .replace('>', "&gt;");
             let _: Result<(u32,), _> = proxy.method_call(
                 "org.freedesktop.Notifications",
                 "Notify",
@@ -39,12 +45,74 @@ pub fn notify(title: String, text: String, icon: &'static str) {
                     0_u32,
                     icon,
                     title,
-                    body,
+                    escape(&text),
                     Vec::<String>::new(),
                     PropMap::new(),
                     -1_i32,
                 ),
             );
+        }
+    });
+}
+
+/// Show a notification with a single action button. The action is reported through
+/// `action` so the caller can stop whatever prompted the notification.
+pub fn notify_action(
+    title: String,
+    text: String,
+    icon: &'static str,
+    label: &'static str,
+    action: watch::Sender<bool>,
+    stopped: watch::Receiver<bool>,
+) {
+    let Ok(permit) = NOTIFICATIONS.try_acquire() else {
+        return;
+    };
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let Ok(bus) = Connection::new_session() else {
+            return;
+        };
+        let proxy = bus.with_proxy(
+            "org.freedesktop.Notifications",
+            "/org/freedesktop/Notifications",
+            Duration::from_secs(3),
+        );
+        let Ok((id,)) = proxy.method_call::<(u32,), _, _, _>(
+            "org.freedesktop.Notifications",
+            "Notify",
+            (
+                "Caelestia Connect",
+                0_u32,
+                icon,
+                title,
+                escape(&text),
+                vec!["default".to_owned(), label.to_owned()],
+                PropMap::new(),
+                -1_i32,
+            ),
+        ) else {
+            return;
+        };
+        let rule = MatchRule::new_signal("org.freedesktop.Notifications", "ActionInvoked");
+        let matched = bus.add_match(
+            rule,
+            move |(signal_id, key): (u32, String), _bus: &Connection, _message: &Message| {
+                if signal_id == id && key == "default" {
+                    let _ = action.send(true);
+                    false
+                } else {
+                    true
+                }
+            },
+        );
+        let deadline = Instant::now() + Duration::from_secs(61);
+        while Instant::now() < deadline && !stopped.has_changed().unwrap_or(true) {
+            let _ = bus.process(Duration::from_millis(200));
+        }
+        if matched.is_ok() {
+            let _: Result<(), _> =
+                proxy.method_call("org.freedesktop.Notifications", "CloseNotification", (id,));
         }
     });
 }

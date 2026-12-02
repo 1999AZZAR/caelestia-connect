@@ -488,6 +488,8 @@ async fn serve_link(
                         }
                     } else if packet.kind == SHARE {
                         crate::share::receive(state, &id, serial, packet);
+                    } else if packet.kind == crate::clipboard::FILE {
+                        crate::clipboard::receive(state, &id, serial, packet);
                     } else if packet.kind == crate::media::INFO {
                         state.receive_media(&id, serial, packet);
                     } else if packet.kind == crate::media::REQUEST {

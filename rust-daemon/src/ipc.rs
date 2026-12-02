@@ -350,6 +350,9 @@ async fn dispatch(
                         .send(device, wire::Packet::new(crate::desktop::RING, json!({})))
                         .await?;
                 }
+                (Some(crate::findthisdevice::PLUGIN), Some("stop")) => {
+                    return Ok(json!(state.stop_ringing(device, None)?));
+                }
                 (Some("share"), Some("share_url")) => {
                     state
                         .share(device, true, arg("url")?.context("missing link")?)

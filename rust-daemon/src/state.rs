@@ -9,7 +9,7 @@ pub use pairing::PairCommand;
 
 use crate::{
     android, audio as volume,
-    clipboard::{self, TEXT},
+    clipboard::{self, CONNECT, TEXT},
     commands as command,
     config::{Config, TrustStore, Trusted, validate_incoming_path},
     desktop::{self, BATTERY, BATTERY_PLUGIN, BATTERY_REQUEST, CONNECTIVITY, RING},
@@ -78,6 +78,8 @@ struct Link {
     call_activity: Option<telephony::Activity>,
     call_thumbnail: Option<[u8; 32]>,
     remote_commands: command::Remote,
+    ring: Option<crate::findthisdevice::Ring>,
+    battery_alerted: bool,
 }
 
 struct Links {
@@ -170,6 +172,7 @@ pub struct State {
     links: Mutex<Links>,
     revision: watch::Sender<u64>,
     clipboard_updates: watch::Sender<Option<String>>,
+    clipboard: Mutex<clipboard::Sync>,
     artwork_directory: PathBuf,
     local_media: mpsc::Sender<local::Request>,
     phone_audio: mpsc::Sender<phone_audio::Request>,
@@ -204,6 +207,7 @@ impl State {
             transfers: Transfers::new(revision.clone()),
             revision,
             clipboard_updates: watch::channel(None).0,
+            clipboard: Mutex::new(clipboard::Sync::default()),
             artwork_directory,
             local_media: workers.local_media,
             phone_audio: workers.phone_audio,
@@ -359,6 +363,8 @@ impl State {
                 call_activity: None,
                 call_thumbnail: None,
                 remote_commands: Default::default(),
+                ring: None,
+                battery_alerted: false,
             },
         );
         links.request_battery(&id);
@@ -371,6 +377,7 @@ impl State {
         self.start_notifications(&id);
         self.request_remote_sinks(&id);
         self.start_commands(&id);
+        self.send_clipboard_connect(&id);
         self.changed();
         Ok(serial)
     }
@@ -562,12 +569,17 @@ impl State {
             }
             ("share", "openUrls")
             | (media::PLUGIN, "hideIdle" | "exportMpris")
+            | ("clipboard", "autoShare" | "sendPassword")
             | (
                 telephony::PAUSE,
                 "conditionTalking" | "actionPause" | "actionMute" | "actionResume",
             )
             | (crate::notifications::PLUGIN, "showPopups" | "copyAuthCodes") => {
                 ensure!(value.is_boolean(), "expected an on/off value")
+            }
+            (crate::findthisdevice::PLUGIN, "ringtone") => {
+                let path = value.as_str().context("expected a sound file")?;
+                ensure!(path.len() <= 4096, "sound path is too long");
             }
             _ => anyhow::bail!("unknown feature setting"),
         }
@@ -587,6 +599,7 @@ impl State {
                     | "clipboard"
                     | "connectivity_report"
                     | "findmyphone"
+                    | crate::findthisdevice::PLUGIN
                     | "ping"
                     | "share"
                     | media::PLUGIN
@@ -629,6 +642,11 @@ impl State {
                 }
                 if plugin == command::REMOTE {
                     link.remote_commands = Default::default();
+                }
+                if plugin == crate::findthisdevice::PLUGIN
+                    && let Some(ring) = link.ring.take()
+                {
+                    ring.stop();
                 }
             }
             if plugin == "share" {
@@ -918,12 +936,32 @@ impl State {
                         plugin_state[id] = status.clone();
                     }
                 }
+                if peer.sends(RING) {
+                    let enabled = trusted.enabled(crate::findthisdevice::PLUGIN);
+                    supported.push(crate::findthisdevice::PLUGIN);
+                    plugins.push(json!({
+                        "id": crate::findthisdevice::PLUGIN, "name": "Find this device",
+                        "description": "Let the device make this computer ring",
+                        "enabled": enabled, "loaded": enabled,
+                        "settings": [{"key": "ringtone", "type": "file", "label": "Sound", "default": ""}],
+                        "values": {"ringtone": trusted.ringtone},
+                        "actions": ["stop"],
+                    }));
+                    if enabled {
+                        plugin_state[crate::findthisdevice::PLUGIN] =
+                            json!({"ringing": link.is_some_and(|link| link.ring.is_some())});
+                    }
+                }
                 if self.config.clipboard.is_some() && (peer.accepts(TEXT) || peer.sends(TEXT)) {
                     supported.push("clipboard");
                     plugins.push(json!({
                         "id": "clipboard", "name": "Clipboard", "description": "Share text from the clipboard",
                         "enabled": trusted.enabled("clipboard"), "loaded": trusted.enabled("clipboard") && peer.accepts(TEXT),
-                        "settings": [], "values": {},
+                        "settings": [
+                            {"key": "autoShare", "type": "bool", "label": "Automatically share the clipboard from this computer", "default": true},
+                            {"key": "sendPassword", "type": "bool", "label": "Include passwords (as marked by password managers)", "default": true},
+                        ],
+                        "values": {"autoShare": trusted.clipboard_auto_share, "sendPassword": trusted.clipboard_send_password},
                     }));
                 }
                 if peer.accepts(PING) || peer.sends(PING) {
@@ -1035,24 +1073,37 @@ impl State {
         }
     }
 
-    pub fn receive_status(&self, id: &str, serial: u64, packet: &Packet) {
+    pub fn receive_status(self: &Arc<Self>, id: &str, serial: u64, packet: &Packet) {
+        if packet.kind == RING {
+            let _ = self.start_ringing(id, serial);
+            return;
+        }
         let mut links = self.links.lock().unwrap();
         let Some(trusted) = links.trust.get(id).filter(|_| !links.blocked.contains(id)) else {
             return;
         };
-        if packet.kind == TEXT && trusted.enabled("clipboard") {
+        if matches!(packet.kind.as_str(), TEXT | CONNECT) && trusted.enabled("clipboard") {
             if self.config.clipboard.is_some()
                 && links
                     .active
                     .get(id)
                     .is_some_and(|link| link.serial == serial)
-            {
-                if let Some(text) = packet
+                && let Some(text) = packet
                     .body
                     .get("content")
                     .and_then(Value::as_str)
                     .filter(|text| text.len() <= clipboard::LIMIT)
-                {
+            {
+                let stale = packet.kind == CONNECT && {
+                    let timestamp = packet
+                        .body
+                        .get("timestamp")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    let current = self.clipboard.lock().unwrap().timestamp;
+                    timestamp == 0 || timestamp < current
+                };
+                if !stale {
                     self.copy_text(text);
                 }
             }
@@ -1071,6 +1122,38 @@ impl State {
                     message.to_owned(),
                     "org.caelestia.Connect",
                 );
+            }
+            return;
+        }
+        let battery = trusted.enabled(BATTERY_PLUGIN);
+        if packet.kind == BATTERY && battery {
+            let Some((_, value)) = desktop::reported_status(packet) else {
+                return;
+            };
+            let low = packet.body.get("thresholdEvent").and_then(Value::as_i64) == Some(1);
+            let Some(link) = links
+                .active
+                .get_mut(id)
+                .filter(|link| link.serial == serial)
+            else {
+                return;
+            };
+            let charging = value["charging"].as_bool() == Some(true);
+            let charge = value["charge"].as_i64().unwrap_or(-1);
+            if low && !charging && !link.battery_alerted {
+                link.battery_alerted = true;
+                desktop::notify(
+                    format!("{}: Low battery", link.peer.name),
+                    format!("Battery at {charge}%"),
+                    "battery-caution",
+                );
+            } else if charging || charge > 20 {
+                link.battery_alerted = false;
+            }
+            if link.status.get(BATTERY_PLUGIN) != Some(&value) {
+                link.status.insert(BATTERY_PLUGIN, value);
+                drop(links);
+                self.changed();
             }
             return;
         }
@@ -1435,9 +1518,88 @@ impl State {
     }
 
     pub fn copy_text(&self, text: &str) {
-        if self.config.clipboard.is_some() {
-            self.clipboard_updates.send_replace(Some(text.to_owned()));
+        if self.config.clipboard.is_none() || text.len() > clipboard::LIMIT {
+            return;
         }
+        {
+            let mut sync = self.clipboard.lock().unwrap();
+            sync.text = text.to_owned();
+            sync.timestamp = crate::wire::timestamp_ms();
+            sync.password = false;
+        }
+        self.clipboard_updates.send_replace(Some(text.to_owned()));
+    }
+
+    /// Broadcast a local clipboard change to devices that accept it.
+    pub async fn local_clipboard_changed(&self, text: String, password: bool) {
+        if text.len() > clipboard::LIMIT {
+            return;
+        }
+        {
+            let mut sync = self.clipboard.lock().unwrap();
+            if sync.text == text {
+                return;
+            }
+            sync.text = text.clone();
+            sync.timestamp = crate::wire::timestamp_ms();
+            sync.password = password;
+        }
+        let recipients: Vec<(String, u64)> = {
+            let links = self.links.lock().unwrap();
+            links
+                .active
+                .iter()
+                .filter(|(id, link)| {
+                    links.trust.get(id).is_some_and(|entry| {
+                        !links.blocked.contains(*id)
+                            && entry.enabled("clipboard")
+                            && entry.clipboard_auto_share
+                            && (!password || entry.clipboard_send_password)
+                    }) && link.peer.accepts(TEXT)
+                })
+                .map(|(id, link)| (id.clone(), link.serial))
+                .collect()
+        };
+        for (id, serial) in recipients {
+            let _ = self
+                .send_on(
+                    &id,
+                    Some(serial),
+                    Packet::new(TEXT, json!({"content": text.clone()})),
+                )
+                .await;
+        }
+    }
+
+    fn send_clipboard_connect(&self, id: &str) {
+        let (text, timestamp, password) = {
+            let sync = self.clipboard.lock().unwrap();
+            (sync.text.clone(), sync.timestamp, sync.password)
+        };
+        if text.is_empty() || text.len() > clipboard::LIMIT {
+            return;
+        }
+        let links = self.links.lock().unwrap();
+        let allowed = links.trust.get(id).is_some_and(|entry| {
+            !links.blocked.contains(id)
+                && entry.enabled("clipboard")
+                && entry.clipboard_auto_share
+                && (!password || entry.clipboard_send_password)
+        });
+        if !allowed {
+            return;
+        }
+        let Some(link) = links
+            .active
+            .get(id)
+            .filter(|link| link.peer.accepts(CONNECT))
+        else {
+            return;
+        };
+        link.queue(Packet::new(
+            CONNECT,
+            json!({"content": text, "timestamp": timestamp}),
+        ));
     }
 
     pub async fn run_clipboard(&self) {
@@ -1451,6 +1613,25 @@ impl State {
                 let _ = clipboard.write(&text).await;
             }
         }
+    }
+
+    pub fn clipboard_target(&self, id: &str, serial: u64) -> Result<(Ipv4Addr, Vec<u8>)> {
+        let links = self.links.lock().unwrap();
+        let trusted = links
+            .trust
+            .get(id)
+            .filter(|entry| !links.blocked.contains(id) && entry.enabled("clipboard"))
+            .context("clipboard sharing is disabled for this device")?;
+        let link = links
+            .active
+            .get(id)
+            .filter(|link| link.serial == serial)
+            .context("device is disconnected")?;
+        Ok((link.peer.address, trusted.certificate.clone()))
+    }
+
+    pub fn clipboard_directory(&self) -> PathBuf {
+        self.artwork_directory.join("clipboard")
     }
 
     pub async fn send_clipboard(&self, id: &str) -> Result<bool> {
@@ -1480,6 +1661,74 @@ impl State {
         )
         .await?;
         Ok(true)
+    }
+
+    pub fn start_ringing(self: &Arc<Self>, id: &str, serial: u64) -> Result<bool> {
+        let (name, ringtone) = {
+            let links = self.links.lock().unwrap();
+            let trusted = links
+                .trust
+                .get(id)
+                .filter(|entry| {
+                    !links.blocked.contains(id) && entry.enabled(crate::findthisdevice::PLUGIN)
+                })
+                .context("ringing this computer is disabled for this device")?;
+            (trusted.name.clone(), trusted.ringtone.clone())
+        };
+        let mut links = self.links.lock().unwrap();
+        let link = links
+            .active
+            .get_mut(id)
+            .filter(|link| link.serial == serial && link.peer.sends(RING))
+            .context("device is disconnected")?;
+        if let Some(ring) = link.ring.take() {
+            ring.stop();
+            drop(links);
+            self.changed();
+            return Ok(false);
+        }
+        link.ring = Some(crate::findthisdevice::start(
+            self,
+            id.to_owned(),
+            serial,
+            name,
+            &ringtone,
+        ));
+        drop(links);
+        self.changed();
+        Ok(true)
+    }
+
+    pub fn stop_ringing(&self, id: &str, serial: Option<u64>) -> Result<bool> {
+        let mut links = self.links.lock().unwrap();
+        let link = links
+            .active
+            .get_mut(id)
+            .filter(|link| serial.is_none_or(|serial| link.serial == serial))
+            .context("device is disconnected")?;
+        let Some(ring) = link.ring.take() else {
+            return Ok(false);
+        };
+        ring.stop();
+        drop(links);
+        self.changed();
+        Ok(true)
+    }
+
+    pub(crate) fn ring_finished(&self, id: &str, serial: u64, token: u64) {
+        let mut links = self.links.lock().unwrap();
+        let Some(link) = links
+            .active
+            .get_mut(id)
+            .filter(|link| link.serial == serial)
+        else {
+            return;
+        };
+        if link.ring.as_ref().is_some_and(|ring| ring.token == token) {
+            link.ring = None;
+            drop(links);
+            self.changed();
+        }
     }
 
     pub async fn ping(&self, id: &str, message: &str) -> Result<()> {

@@ -314,6 +314,7 @@ async def check_rust(me, certificate, peer, newcomer, port, check_gtk, tray_reco
             "battery",
             "connectivity_report",
             "findmyphone",
+            "findthisdevice",
             "clipboard",
             "mprisremote",
             "mpriscontrol",
@@ -394,10 +395,133 @@ async def check_rust(me, certificate, peer, newcomer, port, check_gtk, tray_reco
         assert status["state"]["connectivity_report"]["networkType"] == "5G"
         assert await client.call("device.call", device=peer.device_id, plugin="findmyphone", action="ring")
         await asyncio.to_thread(peer.wait_for, "kdeconnect.findmyphone.request")
-        print("PASS battery, mobile signal, and Ring device", flush=True)
+
+        notifications = tray_record.parent / "notifications"
+
+        def desktop_notifications():
+            return json.loads(notifications.read_text()) if notifications.exists() else {}
+
+        async def desktop_notification(title):
+            async with asyncio.timeout(6):
+                while True:
+                    found = next((entry for entry in desktop_notifications().values() if entry["title"] == title), None)
+                    if found:
+                        return found
+                    await asyncio.sleep(0.05)
+
+        async def low_battery_alerts():
+            return sum(
+                1
+                for entry in desktop_notifications().values()
+                if entry["title"] == f"{peer.name}: Low battery"
+            )
+
+        peer.send("kdeconnect.battery", {"currentCharge": 9, "isCharging": False, "thresholdEvent": 1})
+        low = await desktop_notification(f"{peer.name}: Low battery")
+        assert low["body"] == "Battery at 9%"
+        peer.send("kdeconnect.battery", {"currentCharge": 9, "isCharging": False, "thresholdEvent": 1})
+        await asyncio.sleep(0.6)
+        assert await low_battery_alerts() == 1
+        peer.send("kdeconnect.battery", {"currentCharge": 40, "isCharging": False})
+        peer.send("kdeconnect.battery", {"currentCharge": 9, "isCharging": False, "thresholdEvent": 1})
+        async with asyncio.timeout(6):
+            while await low_battery_alerts() != 2:
+                await asyncio.sleep(0.05)
+        peer.send("kdeconnect.battery", {"currentCharge": 76, "isCharging": True})
+
+        peer.send("kdeconnect.findmyphone.request", {})
+        await wait_for_device(
+            peer.device_id, lambda d: d and d["state"].get("findthisdevice", {}).get("ringing") is True
+        )
+        ring_log = Path(os.environ["CC_TEST_RING"])
+        async with asyncio.timeout(6):
+            while not (ring_log.exists() and ring_log.stat().st_size):
+                await asyncio.sleep(0.05)
+        assert any(
+            name in ring_log.read_text()
+            for name in ("phone-incoming-call.oga", "alarm-clock-elapsed.oga", "bell.oga")
+        )
+        ringing = await desktop_notification(f"{peer.name} is looking for this computer")
+        assert ringing["actions"] == ["default", "Stop"] and ringing["body"] == "Click to stop ringing"
+        bus = Gio.bus_get_sync(Gio.BusType.SESSION)
+        token = next(
+            key
+            for key, entry in desktop_notifications().items()
+            if entry["title"] == f"{peer.name} is looking for this computer"
+        )
+
+        def trigger_action():
+            return bus.call_sync(
+                "org.freedesktop.Notifications",
+                "/org/freedesktop/Notifications",
+                "org.freedesktop.Notifications",
+                "TriggerFixture",
+                GLib.Variant("(sus)", ("ActionInvoked", int(token), "default")),
+                None,
+                Gio.DBusCallFlags.NONE,
+                1000,
+                None,
+            )
+
+        await asyncio.to_thread(trigger_action)
+        await wait_for_device(
+            peer.device_id, lambda d: d and not d["state"].get("findthisdevice", {}).get("ringing")
+        )
+        async with asyncio.timeout(6):
+            while any(
+                entry["title"] == f"{peer.name} is looking for this computer"
+                for entry in desktop_notifications().values()
+            ):
+                await asyncio.sleep(0.05)
+
+        peer.send("kdeconnect.findmyphone.request", {})
+        await wait_for_device(
+            peer.device_id, lambda d: d and d["state"].get("findthisdevice", {}).get("ringing") is True
+        )
+        if gtk_action:
+            await gtk_action(peer.device_id, "findthisdevice")
+        else:
+            assert await client.call("device.call", device=peer.device_id, plugin="findthisdevice", action="stop")
+        await wait_for_device(
+            peer.device_id, lambda d: d and not d["state"].get("findthisdevice", {}).get("ringing")
+        )
+
+        peer.send("kdeconnect.findmyphone.request", {})
+        await wait_for_device(
+            peer.device_id, lambda d: d and d["state"].get("findthisdevice", {}).get("ringing") is True
+        )
+        peer.send("kdeconnect.findmyphone.request", {})
+        await wait_for_device(
+            peer.device_id, lambda d: d and not d["state"].get("findthisdevice", {}).get("ringing")
+        )
+        assert await client.call(
+            "device.setPluginEnabled", device=peer.device_id, plugin="findthisdevice", enabled=False
+        )
+        peer.send("kdeconnect.findmyphone.request", {})
+        await asyncio.sleep(0.3)
+        assert not device(await client.call("state"), peer.device_id)["state"].get("findthisdevice", {}).get(
+            "ringing"
+        )
+        assert await client.call(
+            "device.setPluginEnabled", device=peer.device_id, plugin="findthisdevice", enabled=True
+        )
+        print("PASS battery, low-battery alerts, mobile signal, Ring device, and find-this-device", flush=True)
 
         clipboard = Path(os.environ["CC_TEST_CLIPBOARD"])
+        clipboard_type = Path(os.environ["CC_TEST_CLIPBOARD_TYPE"])
+        state = await client.call("state")
+        clipboard_plugin = next(p for p in device(state, peer.device_id)["plugins"] if p["id"] == "clipboard")
+        assert clipboard_plugin["values"] == {"autoShare": True, "sendPassword": True}
+
+        assert await client.call(
+            "device.setPluginSetting", device=peer.device_id, plugin="clipboard", key="autoShare", value=False
+        )
         clipboard.write_text("Explicit clipboard send")
+        await asyncio.sleep(0.8)
+        assert not any(
+            packet["type"] == "kdeconnect.clipboard" and packet["body"].get("content") == "Explicit clipboard send"
+            for packet in peer.received
+        )
         assert await client.call("device.call", device=peer.device_id, plugin="clipboard", action="send_clipboard")
         await asyncio.to_thread(
             peer.wait_for, "kdeconnect.clipboard", lambda body: body == {"content": "Explicit clipboard send"}
@@ -406,7 +530,51 @@ async def check_rust(me, certificate, peer, newcomer, port, check_gtk, tray_reco
         async with asyncio.timeout(5):
             while clipboard.read_text() != "Received clipboard":
                 await asyncio.sleep(0.05)
-        print("PASS explicit clipboard send and received clipboard text", flush=True)
+        peer.send(
+            "kdeconnect.clipboard.connect",
+            {"content": "Newer clipboard", "timestamp": int(time.time() * 1000) + 60_000},
+        )
+        async with asyncio.timeout(5):
+            while clipboard.read_text() != "Newer clipboard":
+                await asyncio.sleep(0.05)
+        peer.send("kdeconnect.clipboard.connect", {"content": "Stale clipboard", "timestamp": 1})
+        await asyncio.sleep(0.5)
+        assert clipboard.read_text() == "Newer clipboard"
+
+        assert await client.call(
+            "device.setPluginSetting", device=peer.device_id, plugin="clipboard", key="autoShare", value=True
+        )
+        clipboard.write_text("Automatic clipboard")
+        await asyncio.to_thread(
+            peer.wait_for, "kdeconnect.clipboard", lambda body: body.get("content") == "Automatic clipboard", 8
+        )
+        assert await client.call(
+            "device.setPluginSetting", device=peer.device_id, plugin="clipboard", key="autoShare", value=False
+        )
+        clipboard.write_text("Muted clipboard")
+        await asyncio.sleep(1.2)
+        assert not any(
+            packet["type"] == "kdeconnect.clipboard" and packet["body"].get("content") == "Muted clipboard"
+            for packet in peer.received
+        )
+        assert await client.call(
+            "device.setPluginSetting", device=peer.device_id, plugin="clipboard", key="autoShare", value=True
+        )
+
+        image = b"\x89PNG\r\n\x1a\n" + b"clipboard" * 16
+        transfer = peer.send_with_payload("kdeconnect.clipboard.file", {"filename": "Clipboard Image.png"}, image)
+        async with asyncio.timeout(8):
+            while not clipboard.exists() or clipboard.read_bytes() != image:
+                await asyncio.sleep(0.05)
+        assert clipboard_type.read_text() == "image/png"
+        await asyncio.to_thread(transfer.join, 5)
+        assert transfer.result == {"ok": True}
+        print("PASS explicit and automatic clipboard text sync, connect sync, and clipboard files", flush=True)
+
+        clipboard.write_text("Connect sync")
+        await asyncio.to_thread(
+            peer.wait_for, "kdeconnect.clipboard", lambda body: body.get("content") == "Connect sync", 8
+        )
 
         async def share(action, **args):
             return await client.call("device.call", device=peer.device_id, plugin="share", action=action, args=args)
@@ -559,6 +727,10 @@ async def check_connection_recovery(peer, desktop_id, desktop_port, discovery_po
                 peer.device_id, lambda d: d and d["reachable"] and d["address"] == next_address
             )
             assert recovered["state"]["battery"] == {"charge": 76, "charging": True}
+            connection = await asyncio.to_thread(
+                peer.wait_for, "kdeconnect.clipboard.connect", lambda body: body.get("content") == "Connect sync", 6
+            )
+            assert connection["body"]["timestamp"] > 0
             assert await ping(peer.device_id, "address changed")
             await asyncio.to_thread(
                 peer.wait_for, "kdeconnect.ping", lambda body: body.get("message") == "address changed"
@@ -1906,12 +2078,19 @@ def run_isolated(binary: Path, root: Path, check_gtk: bool) -> None:
     clipboard_tools.mkdir()
     xclip = clipboard_tools / "xclip"
     xclip.write_text(
-        '#!/bin/sh\ncase "$3" in\n-o) cat "$CC_TEST_CLIPBOARD";;\n-i) cat >"$CC_TEST_CLIPBOARD";;\n*) exit 1;;\nesac\n'
+        '#!/bin/sh\ncase "$3" in\n-o) cat "$CC_TEST_CLIPBOARD";;\n-i) cat >"$CC_TEST_CLIPBOARD";;\n'
+        '-t) printf \'%s\' "$4" >"$CC_TEST_CLIPBOARD_TYPE"; cat >"$CC_TEST_CLIPBOARD";;\n*) exit 1;;\nesac\n'
     )
     xclip.chmod(0o700)
+    os.environ["CC_TEST_CLIPBOARD_TYPE"] = str(root / "clipboard.type")
     qs = clipboard_tools / "qs"
     qs.write_text("#!/bin/sh\nexit 1\n")
     qs.chmod(0o700)
+    ring = clipboard_tools / "paplay"
+    ring.write_text('#!/bin/sh\nprintf "%s\\n" "$@" >>"$CC_TEST_RING"\nsleep 0.05\n')
+    ring.chmod(0o700)
+    (clipboard_tools / "pw-play").symlink_to(ring)
+    os.environ["CC_TEST_RING"] = str(root / "ring.log")
     os.environ.pop("WAYLAND_DISPLAY", None)
     os.environ.setdefault("DISPLAY", ":99")
     os.environ["PATH"] = str(clipboard_tools) + os.pathsep + os.environ["PATH"]
@@ -2010,9 +2189,11 @@ def run_isolated(binary: Path, root: Path, check_gtk: bool) -> None:
             previous["plugins"]["screensaver_inhibit"] = False
             previous["plugins"]["android"] = True
             previous["plugins"]["battery"] = True
+            previous["plugins"]["findthisdevice"] = True
             previous["plugins"]["sms"] = True
             previous["plugins"]["contacts"] = True
             previous.setdefault("pluginSettings", {})["mprisremote"] = {"hideIdle": False, "exportMpris": False}
+            previous["pluginSettings"]["clipboard"] = {"autoShare": True}
             previous["pluginSettings"]["notifications"] = {"showPopups": False}
             previous["pluginSettings"]["pausemusic"]["actionResume"] = True
             previous["pluginSettings"]["android"]["facing"] = "back"
@@ -2186,6 +2367,15 @@ def run_gtk(device_id: str, action: str) -> int:
                 group = page.overview.commands.get_last_child()
                 item = group.get_first_child() if isinstance(group, Gtk.FlowBox) else None
                 button = item.get_child() if item else None
+            elif action == "findthisdevice":
+                if page.device.get("id") == device_id:
+                    button = page.overview.action_buttons.get("stop-ringing")
+                    if button and button.get_mapped() and button.is_sensitive():
+                        button.emit("clicked")
+                        clicked = True
+                        GLib.timeout_add(100, app.quit)
+                        return GLib.SOURCE_REMOVE
+                button = None
             elif action in {"mirror", "camera"}:
                 if page.device.get("id") == device_id:
                     android = page.device.get("state", {}).get("android", {})
@@ -2282,6 +2472,7 @@ def main() -> int:
             "call",
             "audio-settings",
             "commands",
+            "findthisdevice",
             "mirror",
             "camera",
         ),

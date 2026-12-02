@@ -6,14 +6,14 @@ Baseline `acae300` on `origin/main`. Rust runs the background service. The exist
 
 | Python plugin registry | Count |
 | --- | ---: |
-| Main workflows available in Rust | 17 |
-| Partial Rust implementation | 3 |
-| Python-only | 11 |
-| Total with some Rust support | 20 of 31 (65%) |
+| Main workflows available in Rust | 20 |
+| Partial Rust implementation | 1 |
+| Python-only | 10 |
+| Total with some Rust support | 21 of 31 (68%) |
 
 The counts follow the Python plugin registry. Check a plugin when its tracked workflow works in Rust and its verification is recorded. [Python plugin registry](caelestia_connect/plugins/__init__.py)
 
-**Next small candidates** are the low-battery alert and ringing this computer from a paired phone.
+**Next small candidates** are sending desktop notifications to the phone and reporting this computer's lock state.
 
 ## Shared groundwork
 
@@ -24,9 +24,12 @@ The counts follow the Python plugin registry. Check a plugin when its tracked wo
 
 ## Ported plugins
 
+- [x] `battery` · Show charge and charging state, keep the last reading through brief reconnects, and show a duplicate-suppressed low-battery alert while discharging.
+- [x] `clipboard` · Sync clipboard text automatically in both directions, honour the auto-share and password switches, negotiate the newer clipboard on reconnect, and put received files or images on the desktop clipboard.
 - [x] `connectivity_report` · Mobile network type and signal strength.
 - [x] `contacts` · Sync contacts and reuse the existing vCard cache.
 - [x] `findmyphone` · Ring the paired phone from the desktop.
+- [x] `findthisdevice` · Ring this computer from the paired phone, with a custom sound, automatic unmute, and stop from the overview, the notification, or another request.
 - [x] `mpriscontrol` · Let the phone control desktop media players.
 - [x] `mprisremote` · Show and control phone playback, including album art and desktop MPRIS export.
 - [x] `notifications` · Receive phone notifications with actions, replies, and dismissal.
@@ -44,15 +47,12 @@ The counts follow the Python plugin registry. Check a plugin when its tracked wo
 
 ## Partial ports
 
-- [ ] `battery` · Port the low-battery desktop alert with duplicate suppression. Charge and charging state already appear in GTK and the tray. The last reading survives brief reconnects.
-- [ ] `clipboard` · Port automatic text sync and file clipboard handling. Manual desktop-to-phone text sharing and received phone text already work.
 - [ ] `android` · Port the system-wide virtual webcam through `v4l2loopback`. Screen mirroring, in-place screen power, and camera preview already work in Rust. Front-camera mirroring is optional and starts off for each preview.
 
 ## Python-only plugins
 
 ### Desktop controls and integration
 
-- [ ] `findthisdevice` · Ring this computer from the paired device and stop the ring.
 - [ ] `lockdevice` · Report lock state and support the existing session-control workflow.
 - [ ] `sendnotifications` · Send desktop notifications to the phone.
 - [ ] `sftp` · Browse phone storage through SFTP/SSHFS.
@@ -72,6 +72,8 @@ The counts follow the Python plugin registry. Check a plugin when its tracked wo
 - [x] `acae300` passed 35 Python tests, Clippy, Ruff, and the Rust integration suite with and without GTK.
 - [x] Verified the installed Rust daemon with the real paired Android device. The tray battery reading matched the phone, and all three pairings were preserved.
 - [x] Verified reconnection, scrcpy launch options, screen power, camera rotation, and the mirror switch with simulated peers and command-line tools.
+- [x] Verified the low-battery alert, its duplicate suppression and reset, and ringing this computer through the notification Stop action, the GTK overview, a desktop stop action, and a second request from the phone.
+- [x] Verified automatic and manual clipboard text sync, the auto-share switch, newer-connection negotiation and stale rejection, and a received clipboard image through the simulated peer.
 - [ ] Verify physical screen mirroring and camera video over USB and wireless debugging. Check both lenses, rotation, and screen power while a virtual display is open.
 - [ ] Run a multi-hour comparison of Python and Rust with a paired phone. Measure memory and CPU through idle periods, reconnects, and active streams to assess the original out-of-memory issue.
 
