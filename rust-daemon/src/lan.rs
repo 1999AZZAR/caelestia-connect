@@ -515,7 +515,7 @@ async fn serve_link(
             }
             transmission = outgoing.recv() => {
                 let Some(transmission) = transmission else { break "link was replaced".to_owned(); };
-                if !state.can_transmit(&id, serial, &transmission.packet) {
+                if !state.can_transmit(&id, serial, &transmission) {
                     if let Some(completed) = transmission.completed {
                         let _ = completed.send(Err(anyhow::anyhow!("device is unpaired or disconnected")));
                     }

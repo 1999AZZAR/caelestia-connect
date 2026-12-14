@@ -13,7 +13,7 @@ class ClipboardPlugin(Plugin):
     description = _("Share the clipboard between devices")
     icon = "content_paste"
     incoming = ("kdeconnect.clipboard", "kdeconnect.clipboard.connect", "kdeconnect.clipboard.file")
-    outgoing = ("kdeconnect.clipboard", "kdeconnect.clipboard.connect", "kdeconnect.clipboard.file")
+    outgoing = ("kdeconnect.clipboard", "kdeconnect.clipboard.connect")
     settings_schema = [
         {
             "key": "autoShare",
@@ -62,13 +62,15 @@ class ClipboardPlugin(Plugin):
                 await self.cb.set_file(str(dest), mime)
             return
         content = pkt.get_str("content")
+        if not content:
+            return
         if pkt.type == "kdeconnect.clipboard":
             await self.cb.set_text(content)
         elif pkt.type == "kdeconnect.clipboard.connect":
             ts = pkt.get_int("timestamp")
-            if ts == 0 or ts < self.cb.timestamp or not pkt.has("content"):
+            if ts == 0 or ts <= self.cb.timestamp:
                 return
-            await self.cb.set_text(content)
+            await self.cb.set_text(content, timestamp=ts)
 
     @action
     def send_clipboard(self) -> bool:

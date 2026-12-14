@@ -1,11 +1,22 @@
 use crate::state::State;
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use percent_encoding::{AsciiSet, CONTROLS, percent_encode};
-use std::{env, path::Path, process::Stdio, sync::Arc, time::Duration};
+use std::{
+    env,
+    os::unix::fs::PermissionsExt,
+    path::Path,
+    process::Stdio,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
     process::Command,
+    sync::Semaphore,
     time::{sleep, timeout},
 };
 
@@ -14,14 +25,71 @@ pub const CONNECT: &str = "kdeconnect.clipboard.connect";
 pub const FILE: &str = "kdeconnect.clipboard.file";
 pub const LIMIT: usize = 8192;
 const PASSWORD_HINT: &str = "x-kde-passwordManagerHint";
-const RECORD_SEPARATOR: &[u8] = b"\x1e\x1f";
 const POLL: Duration = Duration::from_millis(400);
+const READ_TIMEOUT: Duration = Duration::from_secs(4);
+const WRITE_TIMEOUT: Duration = Duration::from_secs(15);
+const FILE_LIMIT: u64 = 64 * 1024 * 1024;
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+const FILE_TOTAL_TIMEOUT: Duration = Duration::from_secs(120);
+const CLIPBOARD_KEEP: usize = 8;
+const CLIPBOARD_MAX_BYTES: u64 = 128 * 1024 * 1024;
+const WATCH_HEADER_LIMIT: usize = 64;
+static FILE_DOWNLOADS: Semaphore = Semaphore::const_new(2);
+static FILE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+const WATCH_SCRIPT: &str = r#"if [ "$CLIPBOARD_STATE" = nil ] || [ "$CLIPBOARD_STATE" = clear ]; then
+  cat >/dev/null 2>&1
+  printf 'E 0\n'
+  exit 0
+fi
+types=$(wl-paste --list-types 2>/dev/null) || {
+  cat >/dev/null 2>&1
+  printf 'E 0\n'
+  exit 0
+}
+case "$CLIPBOARD_STATE:$types" in
+  sensitive:*|*x-kde-passwordManagerHint*) flag=P ;;
+  *) flag=N ;;
+esac
+if ! printf '%s\n' "$types" | grep -q '^text/'; then
+  cat >/dev/null 2>&1
+  printf 'E 0\n'
+  exit 0
+fi
+tmp=$(mktemp 2>/dev/null) || {
+  cat >/dev/null 2>&1
+  printf 'E 0\n'
+  exit 0
+}
+trap 'rm -f "$tmp"' EXIT
+cat > "$tmp"
+size=$(wc -c < "$tmp" | tr -d '[:space:]')
+printf '%s %s\n' "$flag" "$size"
+cat "$tmp"
+"#;
+
+#[derive(Clone, Copy)]
+pub enum SendPolicy {
+    Manual,
+    Automatic { password: bool },
+}
+
+#[derive(Clone)]
+pub struct Write {
+    pub generation: u64,
+    pub text: String,
+}
 
 #[derive(Default)]
 pub struct Sync {
     pub text: String,
     pub timestamp: u64,
     pub password: bool,
+    pub generation: u64,
+    pub sequence: u64,
+    pub writing: bool,
+    pub ignore_text: Option<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -31,8 +99,13 @@ pub enum Clipboard {
 }
 
 fn installed(binary: &str) -> bool {
-    env::var_os("PATH")
-        .is_some_and(|path| env::split_paths(&path).any(|dir| dir.join(binary).is_file()))
+    env::var_os("PATH").is_some_and(|path| {
+        env::split_paths(&path).any(|dir| {
+            dir.join(binary)
+                .metadata()
+                .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+        })
+    })
 }
 
 impl Clipboard {
@@ -60,7 +133,7 @@ impl Clipboard {
                 cmd
             }
         };
-        timeout(Duration::from_secs(4), async {
+        timeout(READ_TIMEOUT, async {
             let mut child = command
                 .kill_on_drop(true)
                 .stdin(Stdio::null())
@@ -85,8 +158,11 @@ impl Clipboard {
 
     pub async fn write(self, text: &str) -> Result<()> {
         ensure!(text.len() <= LIMIT, "clipboard text exceeds 8192 bytes");
-        self.write_bytes("text/plain;charset=utf-8", text.as_bytes())
-            .await
+        let mime = match self {
+            Self::Wayland => "text/plain;charset=utf-8",
+            Self::X11 => "UTF8_STRING",
+        };
+        self.write_bytes(mime, text.as_bytes()).await
     }
 
     async fn write_bytes(self, mime: &str, data: &[u8]) -> Result<()> {
@@ -102,7 +178,7 @@ impl Clipboard {
                 cmd
             }
         };
-        timeout(Duration::from_secs(4), async {
+        timeout(WRITE_TIMEOUT, async {
             let mut child = command
                 .kill_on_drop(true)
                 .stdin(Stdio::piped())
@@ -120,10 +196,10 @@ impl Clipboard {
     }
 }
 
-async fn password_present() -> bool {
-    timeout(Duration::from_secs(2), async {
-        let mut child = Command::new("wl-paste")
-            .arg("--list-types")
+async fn x11_password_present() -> bool {
+    let result = timeout(Duration::from_secs(2), async {
+        let mut child = Command::new("xclip")
+            .args(["-selection", "clipboard", "-t", "TARGETS", "-o"])
             .kill_on_drop(true)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -138,27 +214,182 @@ async fn password_present() -> bool {
             .read_to_string(&mut output)
             .await
             .ok()?;
-        let _ = child.wait().await;
-        Some(output)
+        let status = child.wait().await.ok()?;
+        status.success().then_some(output)
     })
-    .await
-    .ok()
-    .flatten()
-    .is_some_and(|types| types.lines().any(|kind| kind.trim() == PASSWORD_HINT))
+    .await;
+    match result {
+        Ok(Some(types)) => types.lines().any(|kind| {
+            let kind = kind.trim().to_ascii_lowercase();
+            kind == PASSWORD_HINT.to_ascii_lowercase()
+                || kind.ends_with(&format!("/{}", PASSWORD_HINT.to_ascii_lowercase()))
+        }),
+        // Fail closed if the selection disappeared or its targets could not be inspected.
+        _ => true,
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum WatchRecord {
+    Text { text: String, password: bool },
+    Empty,
+}
+
+struct PendingRecord {
+    flag: u8,
+    remaining: usize,
+    discard: bool,
+    buffer: Vec<u8>,
+}
+
+impl PendingRecord {
+    fn finish(self) -> Option<WatchRecord> {
+        if self.discard {
+            return Some(WatchRecord::Empty);
+        }
+        match self.flag {
+            b'E' => Some(WatchRecord::Empty),
+            b'P' | b'N' => {
+                if self.buffer.len() > LIMIT {
+                    return Some(WatchRecord::Empty);
+                }
+                let Ok(text) = String::from_utf8(self.buffer) else {
+                    return Some(WatchRecord::Empty);
+                };
+                if text.is_empty() {
+                    Some(WatchRecord::Empty)
+                } else {
+                    Some(WatchRecord::Text {
+                        text,
+                        password: self.flag == b'P',
+                    })
+                }
+            }
+            _ => None,
+        }
+    }
+}
+
+#[derive(Default)]
+struct WatchParser {
+    header: Vec<u8>,
+    pending: Option<PendingRecord>,
+}
+
+impl WatchParser {
+    fn push(&mut self, mut data: &[u8]) -> Vec<WatchRecord> {
+        let mut records = Vec::new();
+        while !data.is_empty() || self.pending.as_ref().is_some_and(|p| p.remaining == 0) {
+            if let Some(pending) = self.pending.as_mut() {
+                let take = pending.remaining.min(data.len());
+                if !pending.discard {
+                    pending.buffer.extend_from_slice(&data[..take]);
+                }
+                pending.remaining -= take;
+                data = &data[take..];
+                if pending.remaining == 0 {
+                    let pending = self.pending.take().unwrap();
+                    if let Some(record) = pending.finish() {
+                        records.push(record);
+                    }
+                }
+                continue;
+            }
+            if let Some(position) = data.iter().position(|&byte| byte == b'\n') {
+                self.header.extend_from_slice(&data[..position]);
+                data = &data[position + 1..];
+                let header = std::mem::take(&mut self.header);
+                if let Some(pending) = parse_watch_header(&header) {
+                    if pending.remaining == 0 {
+                        if let Some(record) = pending.finish() {
+                            records.push(record);
+                        }
+                    } else {
+                        self.pending = Some(pending);
+                    }
+                }
+            } else {
+                let room = WATCH_HEADER_LIMIT.saturating_sub(self.header.len());
+                let take = data.len().min(room);
+                self.header.extend_from_slice(&data[..take]);
+                data = &data[take..];
+                if data.is_empty() {
+                    break;
+                }
+                // An oversized header is malformed; skip it up to the next newline.
+                self.header.clear();
+                if let Some(position) = data.iter().position(|&byte| byte == b'\n') {
+                    data = &data[position + 1..];
+                } else {
+                    break;
+                }
+            }
+        }
+        records
+    }
+}
+
+fn parse_watch_header(header: &[u8]) -> Option<PendingRecord> {
+    let space = header.iter().position(|&byte| byte == b' ')?;
+    let flag = &header[..space];
+    let size = std::str::from_utf8(&header[space + 1..])
+        .ok()?
+        .trim()
+        .parse::<usize>()
+        .ok()?;
+    if flag.len() != 1 || !matches!(flag[0], b'P' | b'N' | b'E') {
+        return None;
+    }
+    let discard = flag[0] == b'E' && size > 0 || size > LIMIT;
+    Some(PendingRecord {
+        flag: flag[0],
+        remaining: size,
+        discard,
+        buffer: if discard {
+            Vec::new()
+        } else {
+            Vec::with_capacity(size)
+        },
+    })
+}
+
+async fn process_watch_record(state: &Arc<State>, record: WatchRecord) {
+    match record {
+        WatchRecord::Text { text, password } => {
+            if !state.clipboard_should_update(&text, password) {
+                return;
+            }
+            let generation = state.clipboard_generation();
+            match Clipboard::Wayland.read().await {
+                Ok(current) if current == text => {
+                    state
+                        .local_clipboard_changed(text, password, generation)
+                        .await;
+                }
+                _ => {}
+            }
+        }
+        WatchRecord::Empty => {
+            if !state.clipboard_should_clear() {
+                return;
+            }
+            let generation = state.clipboard_generation();
+            match Clipboard::Wayland.read().await {
+                Ok(text) if !text.is_empty() => {}
+                _ => {
+                    state
+                        .local_clipboard_changed(String::new(), false, generation)
+                        .await;
+                }
+            }
+        }
+    }
 }
 
 async fn watch(state: &Arc<State>) {
     loop {
         let child = Command::new("wl-paste")
-            .args([
-                "--no-newline",
-                "--type",
-                "text",
-                "--watch",
-                "sh",
-                "-c",
-                "cat; printf '\\036\\037'",
-            ])
+            .args(["--no-newline", "--watch", "sh", "-c", WATCH_SCRIPT])
             .kill_on_drop(true)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -169,42 +400,57 @@ async fn watch(state: &Arc<State>) {
             continue;
         };
         let Some(mut stdout) = child.stdout.take() else {
-            return;
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            sleep(Duration::from_secs(2)).await;
+            continue;
         };
-        let mut buffer = Vec::new();
+        let mut parser = WatchParser::default();
         let mut chunk = [0_u8; 4096];
         loop {
             match stdout.read(&mut chunk).await {
                 Ok(0) | Err(_) => break,
-                Ok(count) => buffer.extend_from_slice(&chunk[..count]),
-            }
-            while let Some(position) = buffer
-                .windows(RECORD_SEPARATOR.len())
-                .position(|window| window == RECORD_SEPARATOR)
-            {
-                let record = buffer.drain(..position).collect::<Vec<_>>();
-                buffer.drain(..RECORD_SEPARATOR.len());
-                if let Ok(text) = String::from_utf8(record) {
-                    let password = password_present().await;
-                    state.local_clipboard_changed(text, password).await;
+                Ok(count) => {
+                    for record in parser.push(&chunk[..count]) {
+                        process_watch_record(state, record).await;
+                    }
                 }
-            }
-            if buffer.len() > LIMIT + 4096 {
-                buffer.clear();
             }
         }
         drop(stdout);
         let _ = child.kill().await;
+        let _ = child.wait().await;
         sleep(Duration::from_secs(2)).await;
     }
 }
 
 async fn poll(state: &Arc<State>) {
     loop {
-        if let Ok(text) = Clipboard::X11.read().await
-            && !text.is_empty()
-        {
-            state.local_clipboard_changed(text, false).await;
+        let generation = state.clipboard_generation();
+        let result = Clipboard::X11.read().await;
+        if state.clipboard_generation() != generation || state.clipboard_writing() {
+            sleep(POLL).await;
+            continue;
+        }
+        match result {
+            Ok(text) if text.is_empty() => {
+                state
+                    .local_clipboard_changed(String::new(), false, generation)
+                    .await;
+            }
+            Ok(text) => {
+                if state.clipboard_text_differs(&text) {
+                    let password = x11_password_present().await;
+                    state
+                        .local_clipboard_changed(text, password, generation)
+                        .await;
+                }
+            }
+            Err(_) => {
+                state
+                    .local_clipboard_changed(String::new(), false, generation)
+                    .await;
+            }
         }
         sleep(POLL).await;
     }
@@ -219,10 +465,6 @@ pub async fn run(state: Arc<State>) {
         Clipboard::X11 => poll(&state).await,
     }
 }
-
-const FILE_LIMIT: u64 = 64 * 1024 * 1024;
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
 fn file_name(name: &str) -> String {
     let component = name.rsplit(['/', '\\']).next().unwrap_or_default().trim();
@@ -288,14 +530,79 @@ pub fn receive(state: &Arc<State>, id: &str, serial: u64, packet: crate::wire::P
     {
         return;
     }
+    let Ok(permit) = FILE_DOWNLOADS.try_acquire() else {
+        return;
+    };
+    let ticket = state.clipboard_file_ticket();
     let name = file_name(name);
     let state = Arc::clone(state);
     let id = id.to_owned();
     tokio::spawn(async move {
-        if let Err(error) = fetch(&state, &id, serial, &packet, &name).await {
+        let _permit = permit;
+        if let Err(error) = fetch(&state, &id, serial, &packet, &name, ticket).await {
             eprintln!("Could not receive clipboard file: {error:#}");
         }
     });
+}
+
+async fn remove_file(target: &Path) {
+    let _ = tokio::fs::remove_file(target).await;
+    if let Some(parent) = target.parent() {
+        let _ = tokio::fs::remove_dir(parent).await;
+    }
+}
+
+async fn clipboard_entry_size(path: &Path) -> u64 {
+    let Ok(meta) = tokio::fs::symlink_metadata(path).await else {
+        return 0;
+    };
+    if !meta.is_dir() {
+        return meta.len();
+    }
+    let mut total = 0_u64;
+    let Ok(mut entries) = tokio::fs::read_dir(path).await else {
+        return 0;
+    };
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        if let Ok(meta) = entry.metadata().await
+            && meta.is_file()
+        {
+            total = total.saturating_add(meta.len());
+        }
+    }
+    total
+}
+
+async fn prune_clipboard_directory(directory: &Path, keep: &Path) {
+    let Ok(mut entries) = tokio::fs::read_dir(directory).await else {
+        return;
+    };
+    let mut candidates = Vec::new();
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let path = entry.path();
+        if path == keep {
+            continue;
+        }
+        let Ok(meta) = tokio::fs::symlink_metadata(&path).await else {
+            continue;
+        };
+        let modified = meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+        let bytes = clipboard_entry_size(&path).await;
+        candidates.push((modified, bytes, path, meta.is_dir()));
+    }
+    candidates.sort_by_key(|candidate| std::cmp::Reverse(candidate.0));
+    let mut kept = 1_usize;
+    let mut total = clipboard_entry_size(keep).await;
+    for (_, bytes, path, is_dir) in candidates {
+        if kept < CLIPBOARD_KEEP && total.saturating_add(bytes) <= CLIPBOARD_MAX_BYTES {
+            kept += 1;
+            total = total.saturating_add(bytes);
+        } else if is_dir {
+            let _ = tokio::fs::remove_dir_all(&path).await;
+        } else {
+            let _ = tokio::fs::remove_file(&path).await;
+        }
+    }
 }
 
 async fn fetch(
@@ -304,6 +611,7 @@ async fn fetch(
     serial: u64,
     packet: &crate::wire::Packet,
     name: &str,
+    ticket: u64,
 ) -> Result<()> {
     let kind = state.config.clipboard.context("clipboard is unavailable")?;
     let length = packet.payload_size.unwrap_or(-1);
@@ -325,9 +633,18 @@ async fn fetch(
     let (address, certificate) = state.clipboard_target(id, serial)?;
     let directory = state.clipboard_directory();
     tokio::fs::create_dir_all(&directory).await?;
-    let temporary = directory.join(format!(".{name}.{}.part", crate::wire::timestamp_ms()));
-    let mut file = tokio::fs::File::create(&temporary).await?;
-    let result = async {
+    let sequence = FILE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let target_dir = directory.join(format!("{}-{sequence}", crate::wire::timestamp_ms()));
+    tokio::fs::create_dir_all(&target_dir).await?;
+    let temporary = target_dir.join(format!(".{name}.part"));
+    let mut file = match tokio::fs::File::create(&temporary).await {
+        Ok(file) => file,
+        Err(error) => {
+            let _ = tokio::fs::remove_dir(&target_dir).await;
+            return Err(error.into());
+        }
+    };
+    let transfer = timeout(FILE_TOTAL_TIMEOUT, async {
         ensure!(port != 0, "invalid clipboard payload port");
         let tcp = timeout(CONNECT_TIMEOUT, TcpStream::connect((address, port)))
             .await
@@ -358,21 +675,60 @@ async fn fetch(
         file.flush().await?;
         let _ = timeout(CONNECT_TIMEOUT, tls.shutdown()).await;
         Ok(())
-    }
+    })
     .await;
+    let result = match transfer {
+        Ok(result) => result,
+        Err(_) => Err(anyhow::anyhow!("clipboard payload transfer timed out")),
+    };
     file.sync_all().await.ok();
     if let Err(error) = result {
-        let _ = tokio::fs::remove_file(&temporary).await;
+        remove_file(&temporary).await;
         return Err(error);
     }
-    let path = directory.join(name);
-    tokio::fs::rename(&temporary, &path).await?;
-    let data = tokio::fs::read(&path).await?;
-    match image_mime(name) {
-        Some(mime) => kind.write_bytes(mime, &data).await,
+    if state.clipboard_sequence() != ticket || state.clipboard_target(id, serial).is_err() {
+        remove_file(&temporary).await;
+        bail!("clipboard changed or device was disconnected while receiving file");
+    }
+    let _io = state.clipboard_io.lock().await;
+    if state.clipboard_sequence() != ticket || state.clipboard_target(id, serial).is_err() {
+        remove_file(&temporary).await;
+        bail!("clipboard changed or device was disconnected while receiving file");
+    }
+    let path = target_dir.join(name);
+    if let Err(error) = tokio::fs::rename(&temporary, &path).await {
+        remove_file(&temporary).await;
+        return Err(error.into());
+    }
+    let generation = state.clipboard_write_start();
+    let write_result = match image_mime(name) {
+        Some(mime) => {
+            let data = match tokio::fs::read(&path).await {
+                Ok(data) => data,
+                Err(error) => {
+                    state.clipboard_write_failed(generation);
+                    let _ = tokio::fs::remove_dir_all(&target_dir).await;
+                    return Err(error.into());
+                }
+            };
+            kind.write_bytes(mime, &data).await
+        }
         None => {
             kind.write_bytes("text/uri-list", file_uri(&path).as_bytes())
                 .await
+        }
+    };
+    match write_result {
+        Ok(()) => {
+            let ignore = image_mime(name).is_none().then(|| file_uri(&path));
+            state.clipboard_file_written(generation, ignore);
+            prune_clipboard_directory(&directory, &target_dir).await;
+            Ok(())
+        }
+        Err(error) => {
+            state.clipboard_write_failed(generation);
+            let _ = tokio::fs::remove_dir_all(&target_dir).await;
+            Err(error)
         }
     }
 }
@@ -386,4 +742,91 @@ pub fn open(path: &Path) -> Result<()> {
         let _ = child.wait().await;
     });
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parser_handles_split_frames_and_flags() {
+        let mut parser = WatchParser::default();
+        assert!(parser.push(b"P 5\nhel").is_empty());
+        assert_eq!(
+            parser.push(b"loN 3\nbyeE 0\n"),
+            vec![
+                WatchRecord::Text {
+                    text: "hello".to_owned(),
+                    password: true
+                },
+                WatchRecord::Text {
+                    text: "bye".to_owned(),
+                    password: false
+                },
+                WatchRecord::Empty,
+            ]
+        );
+    }
+
+    #[test]
+    fn parser_rejects_oversized_and_invalid_records_without_corrupting_next() {
+        let mut parser = WatchParser::default();
+        let oversized = format!("N {}\n", LIMIT + 1);
+        let mut input = oversized.into_bytes();
+        input.extend(std::iter::repeat_n(b'x', LIMIT + 1));
+        input.extend_from_slice(b"N 2\nok");
+        assert_eq!(
+            parser.push(&input),
+            vec![
+                WatchRecord::Empty,
+                WatchRecord::Text {
+                    text: "ok".to_owned(),
+                    password: false
+                }
+            ]
+        );
+
+        let mut parser = WatchParser::default();
+        let mut invalid = b"N 2\n".to_vec();
+        invalid.extend_from_slice(&[0xff, 0xfe]);
+        invalid.extend_from_slice(b"P 2\nok");
+        assert_eq!(
+            parser.push(&invalid),
+            vec![
+                WatchRecord::Empty,
+                WatchRecord::Text {
+                    text: "ok".to_owned(),
+                    password: true
+                }
+            ]
+        );
+    }
+
+    #[test]
+    fn parser_handles_multibyte_text_by_byte_length() {
+        let mut parser = WatchParser::default();
+        let text = "héllo";
+        let input = format!("N {}\n{text}", text.len());
+        assert_eq!(
+            parser.push(input.as_bytes()),
+            vec![WatchRecord::Text {
+                text: text.to_owned(),
+                password: false
+            }]
+        );
+    }
+
+    #[test]
+    fn parser_discards_trailing_partial_frame() {
+        let mut parser = WatchParser::default();
+        assert!(parser.push(b"N 4\nab").is_empty());
+        parser = WatchParser::default();
+        assert_eq!(
+            parser.push(b"P 1\nx"),
+            vec![WatchRecord::Text {
+                text: "x".to_owned(),
+                password: true
+            }]
+        );
+    }
 }

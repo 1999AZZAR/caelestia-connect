@@ -77,6 +77,7 @@ fn transmission(pair: bool, timestamp: Option<u64>) -> Transmission {
     Transmission {
         packet: Packet::new(PAIR, body),
         completed: None,
+        clipboard: None,
     }
 }
 

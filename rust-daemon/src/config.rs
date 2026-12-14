@@ -405,10 +405,6 @@ impl Config {
                     .as_array_mut()
                     .unwrap()
                     .push(json!(crate::clipboard::CONNECT));
-                body["outgoingCapabilities"]
-                    .as_array_mut()
-                    .unwrap()
-                    .push(json!(crate::clipboard::FILE));
             }
         }
         body

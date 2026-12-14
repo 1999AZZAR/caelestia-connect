@@ -38,6 +38,16 @@ static ART_DOWNLOADS: Semaphore = Semaphore::const_new(4);
 pub struct Transmission {
     pub packet: Packet,
     pub completed: Option<oneshot::Sender<Result<()>>>,
+    pub clipboard: Option<clipboard::SendPolicy>,
+}
+
+fn clipboard_allowed(trusted: &Trusted, policy: Option<clipboard::SendPolicy>) -> bool {
+    match policy {
+        Some(clipboard::SendPolicy::Automatic { password }) => {
+            trusted.clipboard_auto_share && (!password || trusted.clipboard_send_password)
+        }
+        _ => true,
+    }
 }
 
 pub struct Peer {
@@ -148,10 +158,15 @@ impl Peer {
 
 impl Link {
     fn queue(&self, packet: Packet) -> bool {
+        self.queue_with(packet, None)
+    }
+
+    fn queue_with(&self, packet: Packet, clipboard: Option<clipboard::SendPolicy>) -> bool {
         self.outbound
             .try_send(Transmission {
                 packet,
                 completed: None,
+                clipboard,
             })
             .is_ok()
     }
@@ -171,8 +186,9 @@ pub struct State {
     pub transfers: Transfers,
     links: Mutex<Links>,
     revision: watch::Sender<u64>,
-    clipboard_updates: watch::Sender<Option<String>>,
+    clipboard_updates: watch::Sender<Option<clipboard::Write>>,
     clipboard: Mutex<clipboard::Sync>,
+    pub(crate) clipboard_io: tokio::sync::Mutex<()>,
     artwork_directory: PathBuf,
     local_media: mpsc::Sender<local::Request>,
     phone_audio: mpsc::Sender<phone_audio::Request>,
@@ -208,6 +224,7 @@ impl State {
             revision,
             clipboard_updates: watch::channel(None).0,
             clipboard: Mutex::new(clipboard::Sync::default()),
+            clipboard_io: tokio::sync::Mutex::new(()),
             artwork_directory,
             local_media: workers.local_media,
             phone_audio: workers.phone_audio,
@@ -440,7 +457,8 @@ impl State {
         Ok(entry.map(|entry| entry.certificate.clone()))
     }
 
-    pub fn can_transmit(&self, id: &str, serial: u64, packet: &Packet) -> bool {
+    pub fn can_transmit(&self, id: &str, serial: u64, transmission: &Transmission) -> bool {
+        let packet = &transmission.packet;
         let links = self.links.lock().unwrap();
         let Some(link) = links.active.get(id).filter(|link| link.serial == serial) else {
             return false;
@@ -455,7 +473,17 @@ impl State {
                     && trusted.is_some_and(|entry| entry.enabled(BATTERY_PLUGIN))
             }
             RING => trusted.is_some_and(|entry| entry.enabled("findmyphone")),
-            TEXT => trusted.is_some_and(|entry| entry.enabled("clipboard")),
+            TEXT => trusted.is_some_and(|entry| {
+                entry.enabled("clipboard")
+                    && link.peer.accepts(TEXT)
+                    && clipboard_allowed(entry, transmission.clipboard)
+            }),
+            CONNECT => trusted.is_some_and(|entry| {
+                entry.enabled("clipboard")
+                    && link.peer.accepts(CONNECT)
+                    && transmission.clipboard.is_some()
+                    && clipboard_allowed(entry, transmission.clipboard)
+            }),
             command::LIST | command::OUTPUT => {
                 link.peer.accepts(&packet.kind)
                     && link.peer.supports_commands(command::LOCAL)
@@ -1092,19 +1120,21 @@ impl State {
                     .body
                     .get("content")
                     .and_then(Value::as_str)
-                    .filter(|text| text.len() <= clipboard::LIMIT)
+                    .filter(|text| !text.is_empty() && text.len() <= clipboard::LIMIT)
             {
-                let stale = packet.kind == CONNECT && {
-                    let timestamp = packet
+                let timestamp = (packet.kind == CONNECT).then(|| {
+                    packet
                         .body
                         .get("timestamp")
                         .and_then(Value::as_u64)
-                        .unwrap_or(0);
+                        .unwrap_or(0)
+                });
+                let stale = timestamp.is_some_and(|timestamp| {
                     let current = self.clipboard.lock().unwrap().timestamp;
-                    timestamp == 0 || timestamp < current
-                };
+                    timestamp == 0 || timestamp <= current
+                });
                 if !stale {
-                    self.copy_text(text);
+                    self.copy_text_with_timestamp(text, timestamp);
                 }
             }
             return;
@@ -1518,56 +1548,172 @@ impl State {
     }
 
     pub fn copy_text(&self, text: &str) {
-        if self.config.clipboard.is_none() || text.len() > clipboard::LIMIT {
+        self.copy_text_with_timestamp(text, None);
+    }
+
+    fn copy_text_with_timestamp(&self, text: &str, timestamp: Option<u64>) {
+        if self.config.clipboard.is_none() || text.is_empty() || text.len() > clipboard::LIMIT {
             return;
         }
-        {
+        let generation = {
             let mut sync = self.clipboard.lock().unwrap();
+            let generation = sync.generation.wrapping_add(1);
+            let timestamp = timestamp
+                .filter(|timestamp| *timestamp > 0)
+                .unwrap_or_else(|| next_timestamp(sync.timestamp));
             sync.text = text.to_owned();
-            sync.timestamp = crate::wire::timestamp_ms();
+            sync.timestamp = timestamp;
             sync.password = false;
+            sync.ignore_text = None;
+            sync.generation = generation;
+            sync.writing = true;
+            sync.sequence = sync.sequence.wrapping_add(1);
+            generation
+        };
+        self.clipboard_updates.send_replace(Some(clipboard::Write {
+            generation,
+            text: text.to_owned(),
+        }));
+    }
+
+    pub fn clipboard_generation(&self) -> u64 {
+        self.clipboard.lock().unwrap().generation
+    }
+
+    pub fn clipboard_sequence(&self) -> u64 {
+        self.clipboard.lock().unwrap().sequence
+    }
+
+    pub fn clipboard_writing(&self) -> bool {
+        self.clipboard.lock().unwrap().writing
+    }
+
+    pub fn clipboard_file_ticket(&self) -> u64 {
+        let mut sync = self.clipboard.lock().unwrap();
+        sync.sequence = sync.sequence.wrapping_add(1);
+        sync.sequence
+    }
+
+    pub fn clipboard_should_update(&self, text: &str, password: bool) -> bool {
+        let mut sync = self.clipboard.lock().unwrap();
+        if sync.writing {
+            return false;
         }
-        self.clipboard_updates.send_replace(Some(text.to_owned()));
+        if sync.ignore_text.as_deref() == Some(text) {
+            sync.ignore_text = None;
+            return false;
+        }
+        sync.text != text || (!text.is_empty() && sync.password != password)
+    }
+
+    pub fn clipboard_text_differs(&self, text: &str) -> bool {
+        let mut sync = self.clipboard.lock().unwrap();
+        if sync.writing {
+            return false;
+        }
+        if sync.ignore_text.as_deref() == Some(text) {
+            sync.ignore_text = None;
+            return false;
+        }
+        sync.text != text
+    }
+
+    pub fn clipboard_should_clear(&self) -> bool {
+        let sync = self.clipboard.lock().unwrap();
+        !sync.writing && !sync.text.is_empty()
+    }
+
+    pub fn clipboard_write_start(&self) -> u64 {
+        let mut sync = self.clipboard.lock().unwrap();
+        let generation = sync.generation.wrapping_add(1);
+        sync.generation = generation;
+        sync.writing = true;
+        generation
+    }
+
+    pub fn clipboard_file_written(&self, generation: u64, ignore_text: Option<String>) {
+        let mut sync = self.clipboard.lock().unwrap();
+        if sync.generation != generation {
+            return;
+        }
+        sync.writing = false;
+        sync.text.clear();
+        sync.password = false;
+        sync.timestamp = next_timestamp(sync.timestamp);
+        sync.ignore_text = ignore_text;
+        sync.generation = sync.generation.wrapping_add(1);
+        sync.sequence = sync.sequence.wrapping_add(1);
+    }
+
+    pub fn clipboard_write_failed(&self, generation: u64) {
+        let mut sync = self.clipboard.lock().unwrap();
+        if sync.generation == generation {
+            sync.writing = false;
+            sync.generation = sync.generation.wrapping_add(1);
+        }
     }
 
     /// Broadcast a local clipboard change to devices that accept it.
-    pub async fn local_clipboard_changed(&self, text: String, password: bool) {
-        if text.len() > clipboard::LIMIT {
+    pub async fn local_clipboard_changed(
+        &self,
+        text: String,
+        password: bool,
+        expected_generation: u64,
+    ) {
+        if self.config.clipboard.is_none() {
             return;
         }
         {
             let mut sync = self.clipboard.lock().unwrap();
+            if sync.generation != expected_generation || sync.writing {
+                return;
+            }
+            if sync.ignore_text.as_deref() == Some(text.as_str()) {
+                sync.ignore_text = None;
+                return;
+            }
+            if text.len() > clipboard::LIMIT || text.is_empty() {
+                if sync.text.is_empty() {
+                    return;
+                }
+                sync.text.clear();
+                sync.password = false;
+                sync.timestamp = next_timestamp(sync.timestamp);
+                sync.ignore_text = None;
+                sync.generation = sync.generation.wrapping_add(1);
+                sync.sequence = sync.sequence.wrapping_add(1);
+                return;
+            }
             if sync.text == text {
+                if sync.password != password {
+                    sync.password = password;
+                    sync.timestamp = next_timestamp(sync.timestamp);
+                    sync.generation = sync.generation.wrapping_add(1);
+                    sync.sequence = sync.sequence.wrapping_add(1);
+                }
                 return;
             }
             sync.text = text.clone();
-            sync.timestamp = crate::wire::timestamp_ms();
+            sync.timestamp = next_timestamp(sync.timestamp);
             sync.password = password;
+            sync.ignore_text = None;
+            sync.generation = sync.generation.wrapping_add(1);
+            sync.sequence = sync.sequence.wrapping_add(1);
         }
-        let recipients: Vec<(String, u64)> = {
-            let links = self.links.lock().unwrap();
-            links
-                .active
-                .iter()
-                .filter(|(id, link)| {
-                    links.trust.get(id).is_some_and(|entry| {
-                        !links.blocked.contains(*id)
-                            && entry.enabled("clipboard")
-                            && entry.clipboard_auto_share
-                            && (!password || entry.clipboard_send_password)
-                    }) && link.peer.accepts(TEXT)
-                })
-                .map(|(id, link)| (id.clone(), link.serial))
-                .collect()
-        };
-        for (id, serial) in recipients {
-            let _ = self
-                .send_on(
-                    &id,
-                    Some(serial),
+        let links = self.links.lock().unwrap();
+        for (id, link) in &links.active {
+            let allowed = links.trust.get(id).is_some_and(|entry| {
+                !links.blocked.contains(id)
+                    && entry.enabled("clipboard")
+                    && entry.clipboard_auto_share
+                    && (!password || entry.clipboard_send_password)
+            }) && link.peer.accepts(TEXT);
+            if allowed {
+                let _ = link.queue_with(
                     Packet::new(TEXT, json!({"content": text.clone()})),
-                )
-                .await;
+                    Some(clipboard::SendPolicy::Automatic { password }),
+                );
+            }
         }
     }
 
@@ -1596,10 +1742,10 @@ impl State {
         else {
             return;
         };
-        link.queue(Packet::new(
-            CONNECT,
-            json!({"content": text, "timestamp": timestamp}),
-        ));
+        let _ = link.queue_with(
+            Packet::new(CONNECT, json!({"content": text, "timestamp": timestamp})),
+            Some(clipboard::SendPolicy::Automatic { password }),
+        );
     }
 
     pub async fn run_clipboard(&self) {
@@ -1608,9 +1754,28 @@ impl State {
         };
         let mut updates = self.clipboard_updates.subscribe();
         while updates.changed().await.is_ok() {
-            let text = updates.borrow_and_update().clone();
-            if let Some(text) = text {
-                let _ = clipboard.write(&text).await;
+            let request = updates.borrow_and_update().clone();
+            let Some(request) = request else {
+                continue;
+            };
+            let _io = self.clipboard_io.lock().await;
+            let result = clipboard.write(&request.text).await;
+            {
+                let mut sync = self.clipboard.lock().unwrap();
+                if sync.generation == request.generation {
+                    sync.writing = false;
+                    sync.generation = sync.generation.wrapping_add(1);
+                    if result.is_err() {
+                        sync.text.clear();
+                        sync.password = false;
+                        sync.ignore_text = None;
+                        sync.timestamp = next_timestamp(sync.timestamp);
+                        sync.sequence = sync.sequence.wrapping_add(1);
+                    }
+                }
+            }
+            if let Err(error) = result {
+                eprintln!("Could not write clipboard text: {error:#}");
             }
         }
     }
@@ -1650,9 +1815,21 @@ impl State {
             );
             link.serial
         };
-        let text = clipboard.read().await?;
+        let text = match clipboard.read().await {
+            Ok(text) => text,
+            Err(_) => return Ok(false),
+        };
         if text.is_empty() {
             return Ok(false);
+        }
+        {
+            let mut sync = self.clipboard.lock().unwrap();
+            sync.text = text.clone();
+            sync.timestamp = next_timestamp(sync.timestamp);
+            sync.password = false;
+            sync.ignore_text = None;
+            sync.generation = sync.generation.wrapping_add(1);
+            sync.sequence = sync.sequence.wrapping_add(1);
         }
         self.send_on(
             id,
@@ -1811,11 +1988,13 @@ impl State {
             }
             link.outbound.clone()
         };
+        let clipboard = (packet.kind == TEXT).then_some(clipboard::SendPolicy::Manual);
         let (completed, result) = oneshot::channel();
         outbound
             .try_send(Transmission {
                 packet,
                 completed: Some(completed),
+                clipboard,
             })
             .context("device is busy or disconnected")?;
         tokio::time::timeout(Duration::from_secs(5), result)
@@ -1823,4 +2002,8 @@ impl State {
             .context("sending to device timed out")?
             .context("device disconnected before sending")?
     }
+}
+
+fn next_timestamp(current: u64) -> u64 {
+    crate::wire::timestamp_ms().max(current.saturating_add(1))
 }

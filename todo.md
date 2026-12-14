@@ -73,7 +73,7 @@ The counts follow the Python plugin registry. Check a plugin when its tracked wo
 - [x] Verified the installed Rust daemon with the real paired Android device. The tray battery reading matched the phone, and all three pairings were preserved.
 - [x] Verified reconnection, scrcpy launch options, screen power, camera rotation, and the mirror switch with simulated peers and command-line tools.
 - [x] Verified the low-battery alert, its duplicate suppression and reset, and ringing this computer through the notification Stop action, the GTK overview, a desktop stop action, and a second request from the phone.
-- [x] Verified automatic and manual clipboard text sync, the auto-share switch, newer-connection negotiation and stale rejection, and a received clipboard image through the simulated peer.
+- [x] Verified automatic and manual clipboard text sync on the X11 polling and Wayland watch paths, the auto-share and password switches, newer-connection negotiation and stale rejection, empty and oversized selections, no echo loops, received clipboard files and images without URI leaks, and watcher restart through the simulated peer.
 - [ ] Verify physical screen mirroring and camera video over USB and wireless debugging. Check both lenses, rotation, and screen power while a virtual display is open.
 - [ ] Run a multi-hour comparison of Python and Rust with a paired phone. Measure memory and CPU through idle periods, reconnects, and active streams to assess the original out-of-memory issue.
 

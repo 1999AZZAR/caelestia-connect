@@ -365,9 +365,7 @@ async def check_rust(me, certificate, peer, newcomer, port, check_gtk, tray_reco
         assert await client.call("device.setPluginEnabled", device=peer.device_id, plugin="ping", enabled=True)
 
         assert "kdeconnect.battery.request" in peer.desktop_identity["body"]["outgoingCapabilities"]
-        await asyncio.to_thread(
-            peer.wait_for, "kdeconnect.battery.request", lambda body: body == {"request": True}, 5
-        )
+        await asyncio.to_thread(peer.wait_for, "kdeconnect.battery.request", lambda body: body == {"request": True}, 5)
         peer.send("kdeconnect.battery", {"currentCharge": 76.0, "isCharging": True})
         peer.send(
             "kdeconnect.connectivity_report", {"signalStrengths": {"0": {"networkType": "5G", "signalStrength": 3}}}
@@ -410,11 +408,7 @@ async def check_rust(me, certificate, peer, newcomer, port, check_gtk, tray_reco
                     await asyncio.sleep(0.05)
 
         async def low_battery_alerts():
-            return sum(
-                1
-                for entry in desktop_notifications().values()
-                if entry["title"] == f"{peer.name}: Low battery"
-            )
+            return sum(1 for entry in desktop_notifications().values() if entry["title"] == f"{peer.name}: Low battery")
 
         peer.send("kdeconnect.battery", {"currentCharge": 9, "isCharging": False, "thresholdEvent": 1})
         low = await desktop_notification(f"{peer.name}: Low battery")
@@ -438,8 +432,7 @@ async def check_rust(me, certificate, peer, newcomer, port, check_gtk, tray_reco
             while not (ring_log.exists() and ring_log.stat().st_size):
                 await asyncio.sleep(0.05)
         assert any(
-            name in ring_log.read_text()
-            for name in ("phone-incoming-call.oga", "alarm-clock-elapsed.oga", "bell.oga")
+            name in ring_log.read_text() for name in ("phone-incoming-call.oga", "alarm-clock-elapsed.oga", "bell.oga")
         )
         ringing = await desktop_notification(f"{peer.name} is looking for this computer")
         assert ringing["actions"] == ["default", "Stop"] and ringing["body"] == "Click to stop ringing"
@@ -464,9 +457,7 @@ async def check_rust(me, certificate, peer, newcomer, port, check_gtk, tray_reco
             )
 
         await asyncio.to_thread(trigger_action)
-        await wait_for_device(
-            peer.device_id, lambda d: d and not d["state"].get("findthisdevice", {}).get("ringing")
-        )
+        await wait_for_device(peer.device_id, lambda d: d and not d["state"].get("findthisdevice", {}).get("ringing"))
         async with asyncio.timeout(6):
             while any(
                 entry["title"] == f"{peer.name} is looking for this computer"
@@ -482,26 +473,20 @@ async def check_rust(me, certificate, peer, newcomer, port, check_gtk, tray_reco
             await gtk_action(peer.device_id, "findthisdevice")
         else:
             assert await client.call("device.call", device=peer.device_id, plugin="findthisdevice", action="stop")
-        await wait_for_device(
-            peer.device_id, lambda d: d and not d["state"].get("findthisdevice", {}).get("ringing")
-        )
+        await wait_for_device(peer.device_id, lambda d: d and not d["state"].get("findthisdevice", {}).get("ringing"))
 
         peer.send("kdeconnect.findmyphone.request", {})
         await wait_for_device(
             peer.device_id, lambda d: d and d["state"].get("findthisdevice", {}).get("ringing") is True
         )
         peer.send("kdeconnect.findmyphone.request", {})
-        await wait_for_device(
-            peer.device_id, lambda d: d and not d["state"].get("findthisdevice", {}).get("ringing")
-        )
+        await wait_for_device(peer.device_id, lambda d: d and not d["state"].get("findthisdevice", {}).get("ringing"))
         assert await client.call(
             "device.setPluginEnabled", device=peer.device_id, plugin="findthisdevice", enabled=False
         )
         peer.send("kdeconnect.findmyphone.request", {})
         await asyncio.sleep(0.3)
-        assert not device(await client.call("state"), peer.device_id)["state"].get("findthisdevice", {}).get(
-            "ringing"
-        )
+        assert not device(await client.call("state"), peer.device_id)["state"].get("findthisdevice", {}).get("ringing")
         assert await client.call(
             "device.setPluginEnabled", device=peer.device_id, plugin="findthisdevice", enabled=True
         )
@@ -509,19 +494,23 @@ async def check_rust(me, certificate, peer, newcomer, port, check_gtk, tray_reco
 
         clipboard = Path(os.environ["CC_TEST_CLIPBOARD"])
         clipboard_type = Path(os.environ["CC_TEST_CLIPBOARD_TYPE"])
+        clipboard_targets = Path(os.environ["CC_TEST_CLIPBOARD_TARGETS"])
         state = await client.call("state")
         clipboard_plugin = next(p for p in device(state, peer.device_id)["plugins"] if p["id"] == "clipboard")
         assert clipboard_plugin["values"] == {"autoShare": True, "sendPassword": True}
+
+        def sent_clipboard(predicate):
+            return any(
+                packet["type"] == "kdeconnect.clipboard" and predicate(str(packet["body"].get("content", "")))
+                for packet in peer.received
+            )
 
         assert await client.call(
             "device.setPluginSetting", device=peer.device_id, plugin="clipboard", key="autoShare", value=False
         )
         clipboard.write_text("Explicit clipboard send")
         await asyncio.sleep(0.8)
-        assert not any(
-            packet["type"] == "kdeconnect.clipboard" and packet["body"].get("content") == "Explicit clipboard send"
-            for packet in peer.received
-        )
+        assert not sent_clipboard(lambda content: content == "Explicit clipboard send")
         assert await client.call("device.call", device=peer.device_id, plugin="clipboard", action="send_clipboard")
         await asyncio.to_thread(
             peer.wait_for, "kdeconnect.clipboard", lambda body: body == {"content": "Explicit clipboard send"}
@@ -530,14 +519,18 @@ async def check_rust(me, certificate, peer, newcomer, port, check_gtk, tray_reco
         async with asyncio.timeout(5):
             while clipboard.read_text() != "Received clipboard":
                 await asyncio.sleep(0.05)
-        peer.send(
-            "kdeconnect.clipboard.connect",
-            {"content": "Newer clipboard", "timestamp": int(time.time() * 1000) + 60_000},
-        )
+        await asyncio.sleep(0.8)
+        assert not sent_clipboard(lambda content: content == "Received clipboard")
+        peer.send("kdeconnect.clipboard", {"content": ""})
+        await asyncio.sleep(0.5)
+        assert clipboard.read_text() == "Received clipboard"
+        timestamp = int(time.time() * 1000) + 60_000
+        peer.send("kdeconnect.clipboard.connect", {"content": "Newer clipboard", "timestamp": timestamp})
         async with asyncio.timeout(5):
             while clipboard.read_text() != "Newer clipboard":
                 await asyncio.sleep(0.05)
         peer.send("kdeconnect.clipboard.connect", {"content": "Stale clipboard", "timestamp": 1})
+        peer.send("kdeconnect.clipboard.connect", {"content": "Equal timestamp", "timestamp": timestamp})
         await asyncio.sleep(0.5)
         assert clipboard.read_text() == "Newer clipboard"
 
@@ -548,19 +541,71 @@ async def check_rust(me, certificate, peer, newcomer, port, check_gtk, tray_reco
         await asyncio.to_thread(
             peer.wait_for, "kdeconnect.clipboard", lambda body: body.get("content") == "Automatic clipboard", 8
         )
+        assert clipboard_type.read_text() == "UTF8_STRING"
         assert await client.call(
             "device.setPluginSetting", device=peer.device_id, plugin="clipboard", key="autoShare", value=False
         )
         clipboard.write_text("Muted clipboard")
         await asyncio.sleep(1.2)
-        assert not any(
-            packet["type"] == "kdeconnect.clipboard" and packet["body"].get("content") == "Muted clipboard"
-            for packet in peer.received
-        )
+        assert not sent_clipboard(lambda content: content == "Muted clipboard")
         assert await client.call(
             "device.setPluginSetting", device=peer.device_id, plugin="clipboard", key="autoShare", value=True
         )
 
+        clipboard_targets.write_text("x-kde-passwordManagerHint\nUTF8_STRING\n")
+        assert await client.call(
+            "device.setPluginSetting", device=peer.device_id, plugin="clipboard", key="sendPassword", value=False
+        )
+        clipboard.write_text("Marked secret")
+        await asyncio.sleep(1.2)
+        assert not sent_clipboard(lambda content: content == "Marked secret")
+        clipboard_targets.write_text("UTF8_STRING\n")
+        clipboard.write_text("Ordinary after secret")
+        await asyncio.to_thread(
+            peer.wait_for, "kdeconnect.clipboard", lambda body: body.get("content") == "Ordinary after secret", 8
+        )
+        assert await client.call(
+            "device.setPluginSetting", device=peer.device_id, plugin="clipboard", key="sendPassword", value=True
+        )
+
+        oversized = "oversized-" + "x" * 9000
+        clipboard.write_text(oversized)
+        await asyncio.sleep(1.1)
+        assert not sent_clipboard(lambda content: content.startswith("oversized-"))
+        clipboard.write_text("After oversized")
+        await asyncio.to_thread(
+            peer.wait_for, "kdeconnect.clipboard", lambda body: body.get("content") == "After oversized", 8
+        )
+
+        assert await client.call(
+            "device.setPluginSetting", device=peer.device_id, plugin="clipboard", key="autoShare", value=True
+        )
+        clipboard.write_text("Repeat me")
+        await asyncio.to_thread(
+            peer.wait_for, "kdeconnect.clipboard", lambda body: body.get("content") == "Repeat me", 8
+        )
+        clipboard.unlink()
+        await asyncio.sleep(0.8)
+        clipboard.write_text("Repeat me")
+        await asyncio.to_thread(
+            peer.wait_for, "kdeconnect.clipboard", lambda body: body.get("content") == "Repeat me", 8
+        )
+
+        notes = b"received clipboard file"
+        transfer = peer.send_with_payload("kdeconnect.clipboard.file", {"filename": "Clipboard notes.txt"}, notes)
+        async with asyncio.timeout(8):
+            while not clipboard.exists() or not clipboard.read_text().startswith("file://"):
+                await asyncio.sleep(0.05)
+        assert clipboard_type.read_text() == "text/uri-list"
+        await asyncio.to_thread(transfer.join, 5)
+        assert transfer.result == {"ok": True}
+        await asyncio.sleep(0.8)
+        assert not sent_clipboard(lambda content: content.startswith("file://"))
+
+        clipboard.write_text("Before image")
+        await asyncio.to_thread(
+            peer.wait_for, "kdeconnect.clipboard", lambda body: body.get("content") == "Before image", 8
+        )
         image = b"\x89PNG\r\n\x1a\n" + b"clipboard" * 16
         transfer = peer.send_with_payload("kdeconnect.clipboard.file", {"filename": "Clipboard Image.png"}, image)
         async with asyncio.timeout(8):
@@ -569,6 +614,10 @@ async def check_rust(me, certificate, peer, newcomer, port, check_gtk, tray_reco
         assert clipboard_type.read_text() == "image/png"
         await asyncio.to_thread(transfer.join, 5)
         assert transfer.result == {"ok": True}
+        clipboard.write_text("Before image")
+        await asyncio.to_thread(
+            peer.wait_for, "kdeconnect.clipboard", lambda body: body.get("content") == "Before image", 8
+        )
         print("PASS explicit and automatic clipboard text sync, connect sync, and clipboard files", flush=True)
 
         clipboard.write_text("Connect sync")
@@ -2078,11 +2127,36 @@ def run_isolated(binary: Path, root: Path, check_gtk: bool) -> None:
     clipboard_tools.mkdir()
     xclip = clipboard_tools / "xclip"
     xclip.write_text(
-        '#!/bin/sh\ncase "$3" in\n-o) cat "$CC_TEST_CLIPBOARD";;\n-i) cat >"$CC_TEST_CLIPBOARD";;\n'
-        '-t) printf \'%s\' "$4" >"$CC_TEST_CLIPBOARD_TYPE"; cat >"$CC_TEST_CLIPBOARD";;\n*) exit 1;;\nesac\n'
+        f"#!{sys.executable}\n"
+        """import os
+import sys
+from pathlib import Path
+
+args = sys.argv[1:]
+clip = Path(os.environ["CC_TEST_CLIPBOARD"])
+type_path = Path(os.environ["CC_TEST_CLIPBOARD_TYPE"])
+targets = Path(os.environ["CC_TEST_CLIPBOARD_TARGETS"])
+mime = None
+for index, arg in enumerate(args):
+    if arg in ("-t", "--type") and index + 1 < len(args):
+        mime = args[index + 1]
+if "-o" in args:
+    if mime == "TARGETS":
+        sys.stdout.write(targets.read_text() if targets.exists() else "UTF8_STRING\\n")
+    elif clip.exists():
+        sys.stdout.buffer.write(clip.read_bytes())
+    else:
+        raise SystemExit(1)
+elif "-i" in args:
+    type_path.write_text(mime or "UTF8_STRING")
+    clip.write_bytes(sys.stdin.buffer.read())
+else:
+    raise SystemExit(1)
+"""
     )
     xclip.chmod(0o700)
     os.environ["CC_TEST_CLIPBOARD_TYPE"] = str(root / "clipboard.type")
+    os.environ["CC_TEST_CLIPBOARD_TARGETS"] = str(root / "clipboard.targets")
     qs = clipboard_tools / "qs"
     qs.write_text("#!/bin/sh\nexit 1\n")
     qs.chmod(0o700)
@@ -2193,7 +2267,7 @@ def run_isolated(binary: Path, root: Path, check_gtk: bool) -> None:
             previous["plugins"]["sms"] = True
             previous["plugins"]["contacts"] = True
             previous.setdefault("pluginSettings", {})["mprisremote"] = {"hideIdle": False, "exportMpris": False}
-            previous["pluginSettings"]["clipboard"] = {"autoShare": True}
+            previous["pluginSettings"]["clipboard"] = {"autoShare": True, "sendPassword": True}
             previous["pluginSettings"]["notifications"] = {"showPopups": False}
             previous["pluginSettings"]["pausemusic"]["actionResume"] = True
             previous["pluginSettings"]["android"]["facing"] = "back"
@@ -2253,6 +2327,292 @@ def run_isolated(binary: Path, root: Path, check_gtk: bool) -> None:
         assert json.loads((fresh / "settings.json").read_text())["futureOption"] == ["unchanged"]
         print(
             "PASS Rust reused its identity, device name, default download path and manual IP after restart", flush=True
+        )
+    finally:
+        disconnect(peer)
+        shutil.rmtree(peer.tmp)
+
+
+def setup_fake_wl_clipboard(root: Path) -> tuple[Path, Path, Path, Path]:
+    tools = root / "clipboard-tools"
+    tools.mkdir()
+    state = root / "clipboard.bin"
+    type_file = root / "clipboard.type"
+    targets = root / "clipboard.targets"
+    os.environ["CC_TEST_CLIPBOARD"] = str(state)
+    os.environ["CC_TEST_CLIPBOARD_TYPE"] = str(type_file)
+    os.environ["CC_TEST_CLIPBOARD_TARGETS"] = str(targets)
+    os.environ["CC_TEST_WATCH_FAIL_ONCE"] = str(root / "watch-fail-once")
+    wl_copy = tools / "wl-copy"
+    wl_copy.write_text(
+        f"#!{sys.executable}\n"
+        """import os
+import sys
+from pathlib import Path
+
+args = sys.argv[1:]
+mime = "text/plain;charset=utf-8"
+for index, arg in enumerate(args):
+    if arg in ("-t", "--type") and index + 1 < len(args):
+        mime = args[index + 1]
+data = sys.stdin.buffer.read()
+state = Path(os.environ["CC_TEST_CLIPBOARD"])
+temporary = state.with_suffix(".copy.tmp")
+temporary.write_bytes(data)
+temporary.replace(state)
+Path(os.environ["CC_TEST_CLIPBOARD_TYPE"]).write_text(mime)
+if mime.startswith("text/"):
+    targets = "\\n".join(dict.fromkeys([mime, "text/plain;charset=utf-8", "text/plain", "UTF8_STRING"]))
+else:
+    targets = mime
+Path(os.environ["CC_TEST_CLIPBOARD_TARGETS"]).write_text(targets + "\\n")
+"""
+    )
+    wl_copy.chmod(0o700)
+    wl_paste = tools / "wl-paste"
+    wl_paste.write_text(
+        f"#!{sys.executable}\n"
+        """import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+args = sys.argv[1:]
+state = Path(os.environ["CC_TEST_CLIPBOARD"])
+targets = Path(os.environ["CC_TEST_CLIPBOARD_TARGETS"])
+if "--list-types" in args:
+    if not targets.exists():
+        raise SystemExit(1)
+    sys.stdout.write(targets.read_text())
+    raise SystemExit(0)
+
+
+def read_clip():
+    try:
+        return state.read_bytes()
+    except FileNotFoundError:
+        return None
+
+
+if "--watch" in args:
+    index = args.index("--watch")
+    command = args[index + 1 :]
+    previous = read_clip()
+    while True:
+        time.sleep(0.02)
+        current = read_clip()
+        if current == previous:
+            continue
+        previous = current
+        environment = dict(os.environ)
+        if current is None:
+            environment["CLIPBOARD_STATE"] = "nil"
+            subprocess.run(command, stdin=subprocess.DEVNULL, env=environment)
+        else:
+            environment["CLIPBOARD_STATE"] = "data"
+            subprocess.run(command, input=current, env=environment)
+        fail = Path(os.environ["CC_TEST_WATCH_FAIL_ONCE"])
+        if fail.exists():
+            fail.unlink()
+            raise SystemExit(0)
+else:
+    data = read_clip()
+    if data is None:
+        raise SystemExit(1)
+    sys.stdout.buffer.write(data)
+"""
+    )
+    wl_paste.chmod(0o700)
+    return state, type_file, targets, tools
+
+
+def run_wayland_isolated(binary: Path, root: Path, check_gtk: bool) -> None:
+    os.environ.update(
+        XDG_CONFIG_HOME=str(root / "config"),
+        XDG_CACHE_HOME=str(root / "cache"),
+        XDG_DATA_HOME=str(root / "data"),
+        XDG_RUNTIME_DIR=str(root / "run"),
+        CAELESTIA_CONNECT_BUS_NAME="org.caelestia.Connect.Daemon.RustWaylandTest",
+        DBUS_SYSTEM_BUS_ADDRESS=os.environ["DBUS_SESSION_BUS_ADDRESS"],
+        NO_PROXY="127.0.0.1",
+        no_proxy="127.0.0.1",
+        WAYLAND_DISPLAY="wayland-test",
+    )
+    os.environ.pop("DISPLAY", None)
+    (root / "run").mkdir(mode=0o700)
+    clipboard, clipboard_type, targets, tools = setup_fake_wl_clipboard(root)
+    os.environ["PATH"] = str(tools) + os.pathsep + os.environ["PATH"]
+    from caelestia_connect.cli import Client
+    from caelestia_connect.config import CONFIG_DIR, IPC_SOCKET
+
+    me, certificate, peer = trust_with_python(IPC_SOCKET, CONFIG_DIR)
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+        command = [str(binary), "--bind", "127.0.0.1", "--discovery-port", str(port), "--no-tray"]
+        with daemon(command, IPC_SOCKET):
+            client = Client()
+            with client.sock:
+                peer.connect_by_broadcast(discovery_port=port)
+                deadline = time.monotonic() + 6
+                while not any(d["id"] == peer.device_id and d["reachable"] for d in client.call("state")["devices"]):
+                    assert time.monotonic() < deadline, "Wayland daemon did not register the peer"
+                    time.sleep(0.05)
+
+                def write_local(text: str, types: str = "text/plain;charset=utf-8\n") -> None:
+                    temporary = clipboard.with_suffix(".test.tmp")
+                    temporary.write_bytes(text.encode())
+                    temporary.replace(clipboard)
+                    clipboard_type.write_text("text/plain;charset=utf-8")
+                    targets.write_text(types)
+
+                def sent(predicate) -> bool:
+                    with peer.cond:
+                        return any(
+                            packet["type"] == "kdeconnect.clipboard"
+                            and predicate(str(packet["body"].get("content", "")))
+                            for packet in peer.received
+                        )
+
+                def clear_received() -> None:
+                    with peer.cond:
+                        peer.received.clear()
+
+                write_local("Wayland local")
+                asyncio.run(
+                    asyncio.to_thread(
+                        peer.wait_for,
+                        "kdeconnect.clipboard",
+                        lambda body: body.get("content") == "Wayland local",
+                        8,
+                    )
+                )
+                clear_received()
+                peer.send("kdeconnect.clipboard", {"content": "Remote to wayland"})
+                deadline = time.monotonic() + 5
+                while clipboard.read_bytes() != b"Remote to wayland":
+                    assert time.monotonic() < deadline, "daemon did not write remote clipboard"
+                    time.sleep(0.05)
+                time.sleep(0.7)
+                assert not sent(lambda content: content == "Remote to wayland")
+                clipboard.unlink(missing_ok=True)
+                targets.unlink(missing_ok=True)
+                time.sleep(0.7)
+                assert not sent(lambda content: content == "")
+                clear_received()
+                write_local("Remote to wayland")
+                asyncio.run(
+                    asyncio.to_thread(
+                        peer.wait_for,
+                        "kdeconnect.clipboard",
+                        lambda body: body.get("content") == "Remote to wayland",
+                        8,
+                    )
+                )
+                clear_received()
+                write_local("oversized-" + "x" * 9000)
+                time.sleep(0.8)
+                assert not sent(lambda content: content.startswith("oversized-"))
+                write_local("After wayland oversized")
+                asyncio.run(
+                    asyncio.to_thread(
+                        peer.wait_for,
+                        "kdeconnect.clipboard",
+                        lambda body: body.get("content") == "After wayland oversized",
+                        8,
+                    )
+                )
+                clear_received()
+                special = "line one\nline two héllo"
+                write_local(special)
+                asyncio.run(
+                    asyncio.to_thread(
+                        peer.wait_for,
+                        "kdeconnect.clipboard",
+                        lambda body: body.get("content") == special,
+                        8,
+                    )
+                )
+                assert client.call(
+                    "device.setPluginSetting",
+                    device=peer.device_id,
+                    plugin="clipboard",
+                    key="sendPassword",
+                    value=False,
+                )
+                clear_received()
+                write_local("Wayland secret", "x-kde-passwordManagerHint\ntext/plain;charset=utf-8\n")
+                time.sleep(0.9)
+                assert not sent(lambda content: content == "Wayland secret")
+                write_local("Wayland ordinary")
+                asyncio.run(
+                    asyncio.to_thread(
+                        peer.wait_for,
+                        "kdeconnect.clipboard",
+                        lambda body: body.get("content") == "Wayland ordinary",
+                        8,
+                    )
+                )
+                assert client.call(
+                    "device.setPluginSetting",
+                    device=peer.device_id,
+                    plugin="clipboard",
+                    key="sendPassword",
+                    value=True,
+                )
+                clear_received()
+                transfer = peer.send_with_payload(
+                    "kdeconnect.clipboard.file", {"filename": "Wayland notes.txt"}, b"wayland file"
+                )
+                deadline = time.monotonic() + 8
+                while not clipboard.exists() or not clipboard.read_text().startswith("file://"):
+                    assert time.monotonic() < deadline, "daemon did not put the clipboard file URI on the clipboard"
+                    time.sleep(0.05)
+                assert clipboard_type.read_text() == "text/uri-list"
+                asyncio.run(asyncio.to_thread(transfer.join, 5))
+                assert transfer.result == {"ok": True}
+                time.sleep(0.7)
+                assert not sent(lambda content: content.startswith("file://"))
+                clear_received()
+                image = b"\\x89PNG\\r\\n\\x1a\\n" + b"wayland" * 16
+                transfer = peer.send_with_payload("kdeconnect.clipboard.file", {"filename": "Wayland Image.png"}, image)
+                deadline = time.monotonic() + 8
+                while not clipboard.exists() or clipboard.read_bytes() != image:
+                    assert time.monotonic() < deadline, "daemon did not put the clipboard image on the clipboard"
+                    time.sleep(0.05)
+                assert clipboard_type.read_text() == "image/png"
+                asyncio.run(asyncio.to_thread(transfer.join, 5))
+                assert transfer.result == {"ok": True}
+                time.sleep(0.5)
+                assert not sent(lambda content: content.startswith("file://"))
+                Path(os.environ["CC_TEST_WATCH_FAIL_ONCE"]).touch()
+                clear_received()
+                write_local("Before watcher restart")
+                asyncio.run(
+                    asyncio.to_thread(
+                        peer.wait_for,
+                        "kdeconnect.clipboard",
+                        lambda body: body.get("content") == "Before watcher restart",
+                        8,
+                    )
+                )
+                time.sleep(2.4)
+                clear_received()
+                write_local("After watcher restart")
+                asyncio.run(
+                    asyncio.to_thread(
+                        peer.wait_for,
+                        "kdeconnect.clipboard",
+                        lambda body: body.get("content") == "After watcher restart",
+                        8,
+                    )
+                )
+                assert any(d["id"] == peer.device_id and d["reachable"] for d in client.call("state")["devices"])
+        print(
+            "PASS Wayland watch framing, password hints, clear/oversize handling, file clipboard, and restart",
+            flush=True,
         )
     finally:
         disconnect(peer)
@@ -2480,6 +2840,7 @@ def main() -> int:
         help=argparse.SUPPRESS,
     )
     parser.add_argument("--isolated", type=Path, help=argparse.SUPPRESS)
+    parser.add_argument("--wayland-isolated", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--mpris-fixture", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--cover-url", help=argparse.SUPPRESS)
     parser.add_argument("--tray-watcher", type=Path, help=argparse.SUPPRESS)
@@ -2495,6 +2856,9 @@ def main() -> int:
     binary = args.binary.resolve(strict=True)
     if args.isolated:
         run_isolated(binary, args.isolated, args.gtk)
+        return 0
+    if args.wayland_isolated:
+        run_wayland_isolated(binary, args.wayland_isolated, args.gtk)
         return 0
     with tempfile.TemporaryDirectory(prefix="cc-rust-", dir="/tmp") as directory:
         root = Path(directory)
@@ -2513,6 +2877,24 @@ def main() -> int:
         ]
         if args.gtk:
             command.append("--gtk")
+        result = subprocess.run(command, check=False).returncode
+        if result:
+            return result
+    with tempfile.TemporaryDirectory(prefix="cc-rust-wayland-", dir="/tmp") as directory:
+        root = Path(directory)
+        config = root / "dbus.conf"
+        config.write_text(BUS_CONFIG)
+        command = [
+            "dbus-run-session",
+            f"--config-file={config}",
+            "--",
+            sys.executable,
+            __file__,
+            "--binary",
+            str(binary),
+            "--wayland-isolated",
+            str(root),
+        ]
         return subprocess.run(command, check=False).returncode
 
 

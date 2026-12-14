@@ -21,9 +21,13 @@ class Clipboard:
         self.timestamp = 0  # ms since epoch of the last change
         self.is_password = False
         self._listeners: list[Callable[[str, bool], None]] = []
-        self._ignore: str | None = None
+        self._ignore_text: str | None = None
         self._watch: LineProcess | None = None
         self.available = bool(which("wl-paste") and which("wl-copy"))
+
+    def _next_timestamp(self) -> int:
+        now = int(time.time() * 1000)
+        return max(now, self.timestamp + 1)
 
     def start(self) -> None:
         if not self.available or self._watch:
@@ -48,40 +52,60 @@ class Clipboard:
 
     async def _on_record(self, record: bytes) -> None:
         text = record.decode(errors="replace")
+        if not text:
+            if self.text:
+                self.text = ""
+                self.is_password = False
+                self._ignore_text = None
+                self.timestamp = self._next_timestamp()
+            return
+        if self._ignore_text is not None and text == self._ignore_text:
+            self._ignore_text = None
+            return
         if text == self.text:
             return
         types = await run("wl-paste", "--list-types", timeout=2)
-        self.is_password = PASSWORD_HINT in types.stdout
+        is_password = types.returncode != 0 or PASSWORD_HINT in types.stdout
+        self.is_password = is_password
         self.text = text
-        self.timestamp = int(time.time() * 1000)
-        if self._ignore is not None and text == self._ignore:
-            self._ignore = None
-            return
+        self._ignore_text = None
+        self.timestamp = self._next_timestamp()
         for cb in list(self._listeners):
             try:
                 cb(text, self.is_password)
             except Exception:
                 log.exception("Clipboard listener failed")
 
-    async def set_text(self, text: str) -> None:
+    async def set_text(self, text: str, *, timestamp: int | None = None) -> None:
         if not self.available:
             return
-        self._ignore = text
+        self._ignore_text = None
         self.text = text
-        self.timestamp = int(time.time() * 1000)
+        self.is_password = False
+        if timestamp is not None and timestamp > 0:
+            self.timestamp = timestamp
+        else:
+            self.timestamp = self._next_timestamp()
         await self._copy(["wl-copy", "--type", "text/plain;charset=utf-8"], text.encode())
 
     async def set_file(self, path: str, mime: str) -> None:
         """Put a received file in the clipboard (images as image data, others as file uri)."""
         if not self.available:
             return
+        self.is_password = False
+        self.timestamp = self._next_timestamp()
         if mime.startswith("image/"):
+            self.text = ""
+            self._ignore_text = None
             with open(path, "rb") as f:
                 await self._copy(["wl-copy", "--type", mime], f.read())
         else:
             from pathlib import Path
 
-            await self._copy(["wl-copy", "--type", "text/uri-list"], (Path(path).as_uri() + "\r\n").encode())
+            uri = Path(path).as_uri() + "\r\n"
+            self.text = ""
+            self._ignore_text = uri
+            await self._copy(["wl-copy", "--type", "text/uri-list"], uri.encode())
 
     @staticmethod
     async def _copy(cmd: list[str], data: bytes) -> None:
