@@ -1,8 +1,14 @@
+mod admission;
 mod audio;
 mod commands;
+mod forward;
+mod input;
+pub mod lock;
 mod messaging;
 mod notifications;
 mod pairing;
+pub mod remote;
+mod sftp;
 pub mod telephony;
 
 pub use pairing::PairCommand;
@@ -25,13 +31,12 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     net::{Ipv4Addr, SocketAddrV4},
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, atomic::AtomicBool},
     time::{Duration, Instant},
 };
 use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 
 const MAX_LINKS: usize = 64;
-const MAX_UNPAIRED: usize = 16;
 const BATTERY_RECONNECT_WINDOW: Duration = Duration::from_secs(30);
 static ART_DOWNLOADS: Semaphore = Semaphore::const_new(4);
 
@@ -78,6 +83,7 @@ struct Link {
     peer: Peer,
     serial: u64,
     preferred: bool,
+    since: Instant,
     outbound: mpsc::Sender<Transmission>,
     pending: Option<pairing::Pending>,
     pair_error: &'static str,
@@ -90,6 +96,9 @@ struct Link {
     remote_commands: command::Remote,
     ring: Option<crate::findthisdevice::Ring>,
     battery_alerted: bool,
+    remote_locked: bool,
+    keyboard_active: bool,
+    tablet_active: bool,
 }
 
 struct Links {
@@ -178,6 +187,7 @@ pub struct Workers {
     pub messaging: std::sync::mpsc::SyncSender<crate::messaging::Request>,
     pub popups: mpsc::Sender<crate::notifications::Popup>,
     pub audio: mpsc::Sender<volume::Request>,
+    pub input: mpsc::Sender<crate::input::Job>,
 }
 
 pub struct State {
@@ -197,7 +207,11 @@ pub struct State {
     popups: mpsc::Sender<crate::notifications::Popup>,
     audio: mpsc::Sender<volume::Request>,
     pub command_jobs: command::Jobs,
+    local_locked: AtomicBool,
+    lock_from_shell: AtomicBool,
     pub android: android::Manager,
+    pub sftp: crate::sftp::Manager,
+    input: mpsc::Sender<crate::input::Job>,
 }
 
 impl State {
@@ -233,7 +247,11 @@ impl State {
             popups: workers.popups,
             audio: workers.audio,
             command_jobs: Default::default(),
+            local_locked: AtomicBool::new(false),
+            lock_from_shell: AtomicBool::new(false),
             android: Default::default(),
+            sftp: Default::default(),
+            input: workers.input,
         }
     }
 
@@ -311,20 +329,50 @@ impl State {
                 "device identity changed"
             );
             let address_changed = paired && old.peer.address != peer.address;
-            ensure!(
-                address_changed || preferred && !old.preferred,
-                "device already connected"
-            );
+            let replacement = admission::Replacement {
+                paired,
+                address_changed,
+                dialed,
+                preferred,
+                old_preferred: old.preferred,
+                old_age: old.since.elapsed(),
+            };
+            ensure!(replacement.allowed(), "device already connected");
             true
         } else {
             ensure!(links.active.len() < MAX_LINKS, "too many connected devices");
             if !paired {
-                let unpaired = links
-                    .active
-                    .keys()
-                    .filter(|id| links.trust.get(id).is_none())
-                    .count();
-                ensure!(unpaired < MAX_UNPAIRED, "too many unpaired devices");
+                let unpaired = || {
+                    links
+                        .active
+                        .iter()
+                        .filter(|(id, _)| links.trust.get(id).is_none())
+                };
+                ensure!(
+                    admission::address_has_room(
+                        peer.address.is_loopback(),
+                        unpaired()
+                            .filter(|(_, link)| link.peer.address == peer.address)
+                            .count(),
+                    ),
+                    "too many unpaired devices from one address"
+                );
+                if unpaired().count() >= admission::MAX_UNPAIRED {
+                    let idle = unpaired()
+                        .filter(|(_, link)| {
+                            link.pending
+                                .as_ref()
+                                .is_none_or(|pending| !pending.is_current())
+                        })
+                        .map(|(id, link)| admission::Idle {
+                            id,
+                            age: link.since.elapsed(),
+                        });
+                    let evicted = admission::evictable(idle)
+                        .map(str::to_owned)
+                        .context("too many unpaired devices")?;
+                    links.active.remove(&evicted);
+                }
             }
             false
         };
@@ -370,6 +418,7 @@ impl State {
                 peer,
                 serial,
                 preferred,
+                since: now,
                 outbound,
                 pending: None,
                 pair_error: "",
@@ -382,6 +431,9 @@ impl State {
                 remote_commands: Default::default(),
                 ring: None,
                 battery_alerted: false,
+                remote_locked: false,
+                keyboard_active: false,
+                tablet_active: false,
             },
         );
         links.request_battery(&id);
@@ -394,6 +446,8 @@ impl State {
         self.start_notifications(&id);
         self.request_remote_sinks(&id);
         self.start_commands(&id);
+        self.start_lock(&id);
+        self.start_input(&id);
         self.send_clipboard_connect(&id);
         self.changed();
         Ok(serial)
@@ -505,6 +559,22 @@ impl State {
                 link.peer.accepts(telephony::MUTE)
                     && trusted.is_some_and(|entry| entry.enabled(telephony::PLUGIN))
             }
+            lock::STATUS | lock::REQUEST => {
+                links.lock_link(id, Some(serial)).is_some() && link.peer.accepts(&packet.kind)
+            }
+            remote::REQUEST => [remote::CONTROL, remote::KEYBOARD]
+                .iter()
+                .any(|plugin| links.remote_link(id, plugin).is_some()),
+            // The echo answers a device's own `sendAck`, so it needs no advertised capability.
+            remote::KEYBOARD_STATE | remote::ECHO => {
+                (packet.kind == remote::ECHO || link.peer.accepts(&packet.kind))
+                    && trusted.is_some_and(|entry| entry.enabled(crate::input::MOUSEPAD))
+            }
+            crate::sftp::REQUEST => {
+                link.peer.supports_sftp()
+                    && trusted.is_some_and(|entry| entry.enabled(crate::sftp::PLUGIN))
+            }
+            crate::forward::PACKET => links.forward_link(id, Some(serial)).is_some(),
             media::REQUEST => trusted.is_some_and(|entry| entry.enabled(media::PLUGIN)),
             media::INFO => trusted.is_some_and(|entry| entry.enabled(local::PLUGIN)),
             kind if crate::notifications::OUTGOING.contains(&kind) => {
@@ -583,6 +653,15 @@ impl State {
         })
     }
 
+    pub fn local_commands_permitted(&self, id: &str) -> bool {
+        let links = self.links.lock().unwrap();
+        !links.blocked.contains(id)
+            && links
+                .trust
+                .get(id)
+                .is_some_and(|entry| entry.enabled(command::LOCAL))
+    }
+
     pub fn set_plugin_setting(
         &self,
         id: &str,
@@ -605,6 +684,7 @@ impl State {
             | (crate::notifications::PLUGIN, "showPopups" | "copyAuthCodes") => {
                 ensure!(value.is_boolean(), "expected an on/off value")
             }
+            (crate::forward::PLUGIN, key) => crate::forward::validate(key, &value)?,
             (crate::findthisdevice::PLUGIN, "ringtone") => {
                 let path = value.as_str().context("expected a sound file")?;
                 ensure!(path.len() <= 4096, "sound path is too long");
@@ -628,6 +708,14 @@ impl State {
                     | "connectivity_report"
                     | "findmyphone"
                     | crate::findthisdevice::PLUGIN
+                    | crate::forward::PLUGIN
+                    | lock::PLUGIN
+                    | remote::CONTROL
+                    | remote::KEYBOARD
+                    | crate::sftp::PLUGIN
+                    | crate::input::MOUSEPAD
+                    | crate::input::DIGITIZER
+                    | crate::input::PRESENTER
                     | "ping"
                     | "share"
                     | media::PLUGIN
@@ -671,6 +759,15 @@ impl State {
                 if plugin == command::REMOTE {
                     link.remote_commands = Default::default();
                 }
+                if plugin == lock::PLUGIN {
+                    link.remote_locked = false;
+                }
+                if plugin == crate::input::DIGITIZER {
+                    link.tablet_active = false;
+                }
+                if plugin == remote::KEYBOARD {
+                    link.keyboard_active = false;
+                }
                 if plugin == crate::findthisdevice::PLUGIN
                     && let Some(ring) = link.ring.take()
                 {
@@ -699,6 +796,12 @@ impl State {
         }
         if enabled && matches!(plugin, command::LOCAL | command::REMOTE) {
             self.start_commands(id);
+        }
+        if enabled && plugin == lock::PLUGIN {
+            self.start_lock(id);
+        }
+        if enabled && plugin == crate::input::MOUSEPAD {
+            self.start_input(id);
         }
         self.changed();
         Ok(())
@@ -742,6 +845,7 @@ impl State {
             .collect();
         let mut devices = Vec::with_capacity(ids.len());
         for id in ids {
+            let id_of_device = id;
             let link = links.active.get(id);
             let peer = link.map(|link| &link.peer);
             let trusted = links.trust.get(id).filter(|_| !links.blocked.contains(id));
@@ -964,6 +1068,111 @@ impl State {
                         plugin_state[id] = status.clone();
                     }
                 }
+                if peer.supports_lock() {
+                    let enabled = trusted.enabled(lock::PLUGIN);
+                    supported.push(lock::PLUGIN);
+                    plugins.push(json!({"id": lock::PLUGIN, "name": "Lock device",
+                        "description": "Lock this computer from the device and see if it is locked",
+                        "enabled": enabled, "loaded": enabled, "settings": [], "values": {}}));
+                    if let Some(link) = link.filter(|_| enabled) {
+                        plugin_state[lock::PLUGIN] = json!({"remoteLocked": link.remote_locked});
+                    }
+                }
+                for (id, title, description) in [
+                    (
+                        remote::CONTROL,
+                        "Remote control",
+                        "Control the device's pointer from this computer",
+                    ),
+                    (
+                        remote::KEYBOARD,
+                        "Remote keyboard",
+                        "Type on the device using this computer's keyboard",
+                    ),
+                ] {
+                    if !peer.supports_remote(id) {
+                        continue;
+                    }
+                    let enabled = trusted.enabled(id);
+                    supported.push(id);
+                    plugins.push(json!({"id": id, "name": title, "description": description,
+                        "enabled": enabled, "loaded": enabled, "settings": [], "values": {}}));
+                    if id == remote::KEYBOARD
+                        && let Some(link) = link.filter(|_| enabled)
+                    {
+                        plugin_state[id] = json!({"active": link.keyboard_active});
+                    }
+                }
+                if peer.supports_sftp() {
+                    let enabled = trusted.enabled(crate::sftp::PLUGIN);
+                    supported.push(crate::sftp::PLUGIN);
+                    plugins.push(
+                        json!({"id": crate::sftp::PLUGIN, "name": "Remote filesystem browser",
+                        "description": "Browse the device's files from this computer",
+                        "enabled": enabled, "loaded": enabled, "settings": [], "values": {}}),
+                    );
+                    if enabled {
+                        let status = self.sftp.status(id_of_device);
+                        let directories: Vec<_> = status
+                            .directories
+                            .iter()
+                            .map(|(path, name)| json!({"path": path, "name": name}))
+                            .collect();
+                        plugin_state[crate::sftp::PLUGIN] = json!({
+                            "available": crate::sftp::available(), "mounted": status.mounted,
+                            "mounting": status.mounting, "directories": directories, "error": status.error,
+                            "mountPoint": crate::sftp::mount_point(self, id_of_device),
+                        });
+                    }
+                }
+                for (id, title, description) in [
+                    (
+                        crate::input::MOUSEPAD,
+                        "Virtual input",
+                        "Use the device as a touchpad and keyboard",
+                    ),
+                    (
+                        crate::input::DIGITIZER,
+                        "Drawing tablet",
+                        "Use the device as a drawing tablet",
+                    ),
+                    (
+                        crate::input::PRESENTER,
+                        "Presentation remote",
+                        "Use the device as a presentation remote with a laser pointer",
+                    ),
+                ] {
+                    if !peer.supports_input(id) {
+                        continue;
+                    }
+                    let enabled = trusted.enabled(id);
+                    supported.push(id);
+                    plugins.push(json!({"id": id, "name": title, "description": description,
+                        "enabled": enabled, "loaded": enabled, "settings": [], "values": {}}));
+                    if id == crate::input::DIGITIZER
+                        && let Some(link) = link.filter(|_| enabled)
+                    {
+                        plugin_state[id] = json!({"active": link.tablet_active});
+                    }
+                }
+                if peer.supports_forwarding() {
+                    let enabled = trusted.enabled(crate::forward::PLUGIN);
+                    supported.push(crate::forward::PLUGIN);
+                    plugins.push(json!({
+                        "id": crate::forward::PLUGIN, "name": "Send notifications",
+                        "description": "Show this computer's notifications on the device",
+                        "enabled": enabled, "loaded": enabled,
+                        "settings": [
+                            {"key": "persistentOnly", "type": "bool", "label": "Only persistent notifications", "default": false},
+                            {"key": "includeBody", "type": "bool", "label": "Include the notification body", "default": true},
+                            {"key": "syncIcons", "type": "bool", "label": "Send icons", "default": true},
+                            {"key": "minUrgency", "type": "choice", "label": "Minimum urgency", "default": 0,
+                                "choices": [[0, "Low"], [1, "Normal"], [2, "Critical"]]},
+                            {"key": "blockedApps", "type": "text", "label": "Blocked applications (one per line)", "default": ""},
+                        ],
+                        "values": trusted.forward.values(),
+                    }));
+                }
                 if peer.sends(RING) {
                     let enabled = trusted.enabled(crate::findthisdevice::PLUGIN);
                     supported.push(crate::findthisdevice::PLUGIN);
@@ -1042,7 +1251,8 @@ impl State {
             "self": {"id": self.config.id, "name": self.config.name(), "type": "desktop", "tcpPort": self.tcp_port,
                 "fingerprint": self.config.fingerprint},
             "settings": self.config.settings_state(),
-            "capabilities": {"uinput": false, "uinputError": "", "sshfs": false, "clipboard": self.config.clipboard.is_some(), "audio": false},
+            "capabilities": {"uinput": crate::input::unavailable_reason().is_none(),
+                "uinputError": crate::input::unavailable_reason().unwrap_or_default(), "sshfs": crate::sftp::available(), "clipboard": self.config.clipboard.is_some(), "audio": false},
             "devices": devices, "transfers": self.transfers.snapshot(),
         })
     }
@@ -1979,6 +2189,10 @@ impl State {
                 RING => ensure!(
                     trusted.enabled("findmyphone") && link.peer.accepts(RING),
                     "ringing unavailable"
+                ),
+                crate::forward::PACKET => ensure!(
+                    links.forward_link(id, serial).is_some(),
+                    "sending notifications is unavailable"
                 ),
                 media::INFO => ensure!(
                     trusted.enabled(local::PLUGIN) && link.peer.controls_local_media(),

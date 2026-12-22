@@ -128,7 +128,14 @@ pub async fn run(
     loop {
         tokio::select! {
             connection = listener.accept() => {
-                let (stream, _) = connection?;
+                let stream = match connection {
+                    Ok((stream, _)) => stream,
+                    Err(error) => {
+                        eprintln!("Could not accept a local client: {error}");
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                        continue;
+                    }
+                };
                 if !stream.peer_cred().is_ok_and(|peer| peer.uid() == uid) {
                     continue;
                 }
@@ -249,6 +256,15 @@ async fn dispatch(
             }
             Ok(json!(true))
         }
+        "session.setLocked" => {
+            state.report_shell_lock(
+                params
+                    .get("locked")
+                    .and_then(Value::as_bool)
+                    .context("expected the lock state")?,
+            );
+            Ok(json!(true))
+        }
         "transfer.cancel" => {
             let id = params
                 .get("id")
@@ -349,6 +365,21 @@ async fn dispatch(
                     state
                         .send(device, wire::Packet::new(crate::desktop::RING, json!({})))
                         .await?;
+                }
+                (Some(crate::state::lock::PLUGIN), Some("set_locked")) => {
+                    return Ok(json!(state.set_remote_lock(device, args)?));
+                }
+                (
+                    Some(plugin @ (crate::state::remote::CONTROL | crate::state::remote::KEYBOARD)),
+                    Some(action),
+                ) => {
+                    return Ok(json!(state.remote_input(device, plugin, action, args)?));
+                }
+                (Some(crate::sftp::PLUGIN), Some(action)) => {
+                    return Ok(json!(state.sftp_action(device, action, args)?));
+                }
+                (Some(crate::forward::PLUGIN), Some("test")) => {
+                    return Ok(json!(state.test_notification(device)?));
                 }
                 (Some(crate::findthisdevice::PLUGIN), Some("stop")) => {
                     return Ok(json!(state.stop_ringing(device, None)?));

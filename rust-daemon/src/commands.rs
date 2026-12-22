@@ -26,6 +26,7 @@ const MAX_LIST_BYTES: usize = 52 * 1024;
 const OUTPUT_BYTES: u64 = 48 * 1024;
 const MAX_JOBS: usize = 4;
 const MAX_DURATION: Duration = Duration::from_secs(120);
+const OUTPUT_GRACE: Duration = Duration::from_secs(1);
 
 #[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct Definition {
@@ -246,7 +247,6 @@ impl Remote {
 
 struct Job {
     device: String,
-    serial: u64,
     cancel: Option<oneshot::Sender<()>>,
 }
 
@@ -272,7 +272,6 @@ impl Jobs {
             id,
             Job {
                 device: device.to_owned(),
-                serial,
                 cancel: Some(cancel),
             },
         );
@@ -291,13 +290,10 @@ impl Jobs {
         });
     }
 
-    pub fn stop(&self, device: &str, serial: u64) {
+    /// Commands outlive a dropped link, so any later link of the device may stop them.
+    pub fn stop(&self, device: &str) {
         let mut jobs = self.0.lock().unwrap();
-        for job in jobs
-            .entries
-            .values_mut()
-            .filter(|job| job.device == device && job.serial == serial)
-        {
+        for job in jobs.entries.values_mut().filter(|job| job.device == device) {
             if let Some(cancel) = job.cancel.take() {
                 let _ = cancel.send(());
             }
@@ -330,11 +326,10 @@ struct Execution<'a> {
 impl Execution<'_> {
     fn send(&self, mut body: Value) {
         body["id"] = json!(self.id);
-        self.state
-            .send_command(self.device, self.serial, OUTPUT, body);
+        self.state.send_command(self.device, OUTPUT, body);
     }
 
-    async fn output(&self, stream: impl AsyncRead + Unpin, key: &str) {
+    async fn output(&self, stream: &mut (impl AsyncRead + Unpin), key: &str) {
         let mut stream = BufReader::new(stream.take(OUTPUT_BYTES));
         let mut buf = [0_u8; 4096];
         let mut pending = Vec::new();
@@ -359,6 +354,8 @@ impl Execution<'_> {
         if !pending.is_empty() {
             self.send_lines(key, &[String::from_utf8_lossy(&pending).into_owned()]);
         }
+        // Keep the pipe drained so a chatty command is not stopped by SIGPIPE.
+        let _ = tokio::io::copy(stream.into_inner().into_inner(), &mut tokio::io::sink()).await;
     }
 
     fn send_lines(&self, key: &str, lines: &[String]) {
@@ -394,20 +391,33 @@ impl Execution<'_> {
         let code = match process.spawn() {
             Ok(mut child) => {
                 let mut group = ProcessGroup(child.id().map(|pid| pid as libc::pid_t));
-                let stdout = child.stdout.take().expect("command stdout is piped");
-                let stderr = child.stderr.take().expect("command stderr is piped");
+                let mut stdout = child.stdout.take().expect("command stdout is piped");
+                let mut stderr = child.stderr.take().expect("command stderr is piped");
                 let exited = async {
-                    tokio::join!(self.output(stdout, "stdout"), self.output(stderr, "stderr"));
-                    child
-                        .wait()
-                        .await
-                        .ok()
-                        .and_then(|status| status.code())
-                        .unwrap_or(125)
+                    let output = async {
+                        tokio::join!(
+                            self.output(&mut stdout, "stdout"),
+                            self.output(&mut stderr, "stderr")
+                        );
+                    };
+                    tokio::pin!(output);
+                    let mut drained = false;
+                    let status = tokio::select! {
+                        status = child.wait() => status,
+                        _ = &mut output => {
+                            drained = true;
+                            child.wait().await
+                        }
+                    };
+                    // A program started in the background may hold the pipes open for good.
+                    if !drained {
+                        let _ = tokio::time::timeout(OUTPUT_GRACE, output).await;
+                    }
+                    status.ok().and_then(|status| status.code()).unwrap_or(125)
                 };
                 let revoked = async {
                     while revision.changed().await.is_ok() {
-                        if !self.state.local_commands_allowed(self.device, self.serial) {
+                        if !self.state.local_commands_permitted(self.device) {
                             break;
                         }
                     }
@@ -418,9 +428,20 @@ impl Execution<'_> {
                     _ = revoked => 130,
                     _ = tokio::time::sleep(MAX_DURATION) => 124,
                 };
+                let finished = group.0.is_none();
                 drop(group);
                 if child.id().is_some() {
                     let _ = child.wait().await;
+                }
+                if finished {
+                    tokio::spawn(async move {
+                        let mut discard = tokio::io::sink();
+                        let mut discard_errors = tokio::io::sink();
+                        let _ = tokio::join!(
+                            tokio::io::copy(&mut stdout, &mut discard),
+                            tokio::io::copy(&mut stderr, &mut discard_errors)
+                        );
+                    });
                 }
                 code
             }

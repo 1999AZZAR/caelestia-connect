@@ -81,6 +81,9 @@ class Session:
             path = "/org/freedesktop/login1/session/auto"
             sid = os.environ.get("XDG_SESSION_ID")
             if sid:
+                # logind escapes a leading digit in object paths: session "2" lives at .../session/_32
+                if sid[0].isdigit():
+                    sid = f"_3{sid}"
                 path = f"/org/freedesktop/login1/session/{sid}"
             self._session = await Gio.DBusProxy.new(
                 bus, Gio.DBusProxyFlags.NONE, None, "org.freedesktop.login1", path, "org.freedesktop.login1.Session"

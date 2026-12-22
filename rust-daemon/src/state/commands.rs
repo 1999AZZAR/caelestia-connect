@@ -49,14 +49,6 @@ impl State {
         }
     }
 
-    pub fn local_commands_allowed(&self, id: &str, serial: u64) -> bool {
-        self.links
-            .lock()
-            .unwrap()
-            .command_link(id, commands::LOCAL, Some(serial))
-            .is_some()
-    }
-
     pub fn local_command_script(&self, id: &str, serial: u64, key: &str) -> Option<String> {
         let links = self.links.lock().unwrap();
         let (_, trust) = links.command_link(id, commands::LOCAL, Some(serial))?;
@@ -66,10 +58,11 @@ impl State {
             .map(|command| command.command.clone())
     }
 
-    pub fn send_command(&self, id: &str, serial: u64, kind: &str, body: Value) -> bool {
+    /// Goes to the current link, so a command started before a reconnect still reports back.
+    pub fn send_command(&self, id: &str, kind: &str, body: Value) -> bool {
         let links = self.links.lock().unwrap();
         links
-            .command_link(id, commands::LOCAL, Some(serial))
+            .command_link(id, commands::LOCAL, None)
             .is_some_and(|(link, _)| link.peer.accepts(kind) && link.queue(Packet::new(kind, body)))
     }
 
@@ -94,7 +87,7 @@ impl State {
             let _ = crate::tray::open_window(&["--device", id, "--page", "settings"]);
         } else if body.get("stop").and_then(Value::as_bool) == Some(true) {
             drop(links);
-            self.command_jobs.stop(id, serial);
+            self.command_jobs.stop(id);
         }
     }
 

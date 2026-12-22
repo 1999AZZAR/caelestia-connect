@@ -96,7 +96,35 @@ impl Archive {
         ))?)
     }
 
-    pub(super) fn save(&self, path: &Path) -> Result<()> {
+    /// Drops the oldest messages until the saved file can be loaded again.
+    fn trim(&mut self, limit: u64) -> Result<()> {
+        while serde_json::to_vec_pretty(self)?.len() as u64 >= limit {
+            let mut dated: Vec<_> = self
+                .threads
+                .iter()
+                .flat_map(|(thread, messages)| {
+                    messages.iter().map(move |(key, message)| {
+                        let date = message.get("date").and_then(number).unwrap_or_default();
+                        (date, thread.clone(), key.clone())
+                    })
+                })
+                .collect();
+            if dated.is_empty() {
+                break;
+            }
+            dated.sort();
+            for (_, thread, key) in dated.iter().take(dated.len().div_ceil(10)) {
+                if let Some(messages) = self.threads.get_mut(thread) {
+                    messages.remove(key);
+                }
+            }
+            self.threads.retain(|_, messages| !messages.is_empty());
+        }
+        Ok(())
+    }
+
+    pub(super) fn save(&mut self, path: &Path) -> Result<()> {
+        self.trim(ARCHIVE_LIMIT)?;
         private_dir(path.parent().context("missing archive directory")?)?;
         save_json(path, self)
     }
@@ -313,4 +341,27 @@ pub(super) fn load_attachments(paths: &[Value]) -> Result<Vec<Value>> {
         fields.push(json!({"fileName": name, "base64EncodedFile": openssl::base64::encode_block(&bytes), "mimeType": mime(&path)}));
     }
     Ok(fields)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn trim_drops_the_oldest_messages_first() {
+        let mut archive = Archive::default();
+        let messages: Vec<_> = (0..40)
+            .map(|index| {
+                json!({"_id": index, "thread_id": 1, "date": 1000 + index, "type": 1,
+                    "body": "x".repeat(200)})
+            })
+            .collect();
+        archive.merge(&json!({ "messages": messages }));
+        let full = serde_json::to_vec_pretty(&archive).unwrap().len() as u64;
+        archive.trim(full / 2).unwrap();
+        let kept = serde_json::to_string(&archive).unwrap();
+        assert!((kept.len() as u64) < full / 2);
+        assert!(kept.contains("1039") && !kept.contains("1000"));
+    }
 }

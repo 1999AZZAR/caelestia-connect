@@ -15,6 +15,7 @@ pub const SHARE: &str = "kdeconnect.share.request";
 pub const PAIR: &str = "kdeconnect.pair";
 pub const IDENTITY_LIMIT: usize = 8192;
 pub const FRAME_LIMIT: usize = 64 * 1024;
+pub const PAIRED_FRAME_LIMIT: usize = 4 * 1024 * 1024;
 
 pub fn timestamp_ms() -> u64 {
     SystemTime::now()

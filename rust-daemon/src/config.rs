@@ -79,6 +79,7 @@ pub struct Trusted {
     pub media_export: bool,
     pub phone_audio_address: String,
     pub notification_popups: bool,
+    pub forward: crate::forward::Settings,
     pub notification_copy_codes: bool,
     pub pause_music: crate::state::telephony::PauseSettings,
     pub local_commands: crate::commands::Definitions,
@@ -87,10 +88,10 @@ pub struct Trusted {
 
 impl Trusted {
     pub fn enabled(&self, plugin: &str) -> bool {
-        self.plugins
-            .get(plugin)
-            .copied()
-            .unwrap_or(plugin != crate::idle::PLUGIN)
+        self.plugins.get(plugin).copied().unwrap_or(!matches!(
+            plugin,
+            crate::idle::PLUGIN | crate::forward::PLUGIN
+        ))
     }
 }
 
@@ -406,8 +407,48 @@ impl Config {
                     .unwrap()
                     .push(json!(crate::clipboard::CONNECT));
             }
+            for (capabilities, kinds) in [
+                (
+                    "incomingCapabilities",
+                    [
+                        crate::state::lock::STATUS,
+                        crate::state::lock::REQUEST,
+                        crate::forward::REQUEST,
+                        crate::sftp::INFO,
+                        crate::state::remote::ECHO,
+                        crate::state::remote::KEYBOARD_STATE,
+                        crate::state::remote::REQUEST,
+                        crate::input::PEN,
+                        crate::input::PEN_SESSION,
+                        crate::input::PRESENTATION,
+                    ]
+                    .as_slice(),
+                ),
+                (
+                    "outgoingCapabilities",
+                    [
+                        crate::state::lock::STATUS,
+                        crate::state::lock::REQUEST,
+                        crate::forward::PACKET,
+                        crate::sftp::REQUEST,
+                        crate::state::remote::REQUEST,
+                        crate::state::remote::KEYBOARD_STATE,
+                        crate::state::remote::ECHO,
+                    ]
+                    .as_slice(),
+                ),
+            ] {
+                body[capabilities]
+                    .as_array_mut()
+                    .unwrap()
+                    .extend(kinds.iter().map(|kind| json!(kind)));
+            }
         }
         body
+    }
+
+    pub fn private_key_path(&self) -> PathBuf {
+        self.directory.join("privateKey.pem")
     }
 
     pub fn set_startup_name(&mut self, name: String, fallback: bool) {
@@ -610,6 +651,9 @@ impl TrustStore {
                 .and_then(|settings| settings.get("exportMpris"))
                 .and_then(Value::as_bool)
                 .unwrap_or(true),
+            forward: crate::forward::Settings::read(
+                device.plugin_settings.get(crate::forward::PLUGIN),
+            ),
             notification_popups: device
                 .plugin_settings
                 .get(crate::notifications::PLUGIN)
@@ -712,6 +756,7 @@ impl TrustStore {
                 entry.local_commands = crate::commands::load(Some(&value))
             }
             (crate::android::PLUGIN, key) => entry.android.set(key, value),
+            (crate::forward::PLUGIN, key) => entry.forward.set(key, &value),
             _ => unreachable!("unsupported feature setting"),
         }
         Ok(())

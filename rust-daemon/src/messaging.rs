@@ -197,7 +197,10 @@ impl Cache {
 
     fn flush(&mut self) -> Result<()> {
         if self.save_at.is_some() {
-            self.archive()?.save(&self.sms_path)?;
+            self.sms
+                .as_mut()
+                .context("could not read saved SMS history")?
+                .save(&self.sms_path)?;
             self.save_at = None;
         }
         Ok(())

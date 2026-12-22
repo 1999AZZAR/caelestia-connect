@@ -177,13 +177,19 @@ fn signal(name: &str) -> Message {
     Message::new_signal(OBJECT, ITEM, name).expect("valid tray signal")
 }
 
-pub fn open_window(args: &[&str]) -> std::io::Result<()> {
-    let installed = std::env::var_os("HOME")
+/// The GTK client, which also provides the presentation overlay.
+pub fn client_program() -> PathBuf {
+    if let Some(program) = std::env::var_os("CAELESTIA_CONNECT_UI") {
+        return program.into();
+    }
+    std::env::var_os("HOME")
         .map(|home| PathBuf::from(home).join(".local/bin/caelestia-connect"))
-        .filter(|path| path.is_file());
-    let mut child = Command::new(installed.unwrap_or_else(|| PathBuf::from("caelestia-connect")))
-        .args(args)
-        .spawn()?;
+        .filter(|path| path.is_file())
+        .unwrap_or_else(|| PathBuf::from("caelestia-connect"))
+}
+
+pub fn open_window(args: &[&str]) -> std::io::Result<()> {
+    let mut child = Command::new(client_program()).args(args).spawn()?;
     tokio::spawn(async move {
         let _ = child.wait().await;
     });

@@ -292,6 +292,12 @@ async def check_rust(me, certificate, peer, newcomer, port, check_gtk, tray_reco
             assert not discovered["paired"]
         print("PASS mDNS discovery of a peer using the Python responder format", flush=True)
 
+        with phone(certificate) as stale_pairing:
+            await asyncio.to_thread(stale_pairing.connect_direct, tcp, me["id"])
+            stale_pairing.send("kdeconnect.ping")
+            await asyncio.to_thread(stale_pairing.wait_for, "kdeconnect.pair", lambda body: body == {"pair": False}, 5)
+        print("PASS an unpaired peer that acts paired is told it is not", flush=True)
+
         with phone(certificate, device_id=peer.device_id) as other_key:
             try:
                 await asyncio.to_thread(other_key.connect_direct, tcp, me["id"])
@@ -329,6 +335,13 @@ async def check_rust(me, certificate, peer, newcomer, port, check_gtk, tray_reco
             "runcommand",
             "remotecommands",
             "android",
+            "lockdevice",
+            "remotecontrol",
+            "remotekeyboard",
+            "sftp",
+            "mousepad",
+            "digitizer",
+            "presenter",
         }
         assert await send_ping(peer.device_id, "sent by Rust")
         await asyncio.to_thread(peer.wait_for, "kdeconnect.ping", lambda body: body.get("message") == "sent by Rust")
@@ -342,6 +355,12 @@ async def check_rust(me, certificate, peer, newcomer, port, check_gtk, tray_reco
         await check_phone_audio(client, peer, wait_for_device)
         await check_messaging(client, peer, gtk_action if check_gtk else None)
         await check_notifications(client, peer, tray_record.parent, gtk_action if check_gtk else None)
+        await check_lock(client, peer, wait_for_device)
+        await check_send_notifications(client, peer)
+        await check_large_packet(client, peer)
+        await check_remote_input(client, peer, wait_for_device)
+        await check_desktop_input(client, peer, wait_for_device)
+        await check_sftp(client, peer, wait_for_device, tcp, me["id"])
         inhibitor = tray_record.parent / "inhibitor"
         assert not inhibitor.exists()
 
@@ -469,7 +488,7 @@ async def check_rust(me, certificate, peer, newcomer, port, check_gtk, tray_reco
         await wait_for_device(
             peer.device_id, lambda d: d and d["state"].get("findthisdevice", {}).get("ringing") is True
         )
-        if gtk_action:
+        if check_gtk:
             await gtk_action(peer.device_id, "findthisdevice")
         else:
             assert await client.call("device.call", device=peer.device_id, plugin="findthisdevice", action="stop")
@@ -831,6 +850,414 @@ async def check_connection_recovery(peer, desktop_id, desktop_port, discovery_po
         record = json.loads(trust.read_text())[peer.device_id]
         assert (record["lastAddress"], record["lastPort"]) == (discovered_address, next_port)
     print("PASS discovery keeps an active link and can recover through a previously seen address", flush=True)
+
+
+async def check_lock(client, peer, wait_for_device):
+    def plugin(state, plugin_id):
+        found = next(d for d in state["devices"] if d["id"] == peer.device_id)
+        return next(p for p in found["plugins"] if p["id"] == plugin_id)
+
+    log = Path(os.environ["CC_TEST_LOGINCTL"])
+
+    async def expect_session(command):
+        async with asyncio.timeout(5):
+            while not log.exists() or command not in log.read_text().splitlines():
+                await asyncio.sleep(0.05)
+
+    async def expect_packet(ptype, body):
+        await asyncio.to_thread(peer.wait_for, ptype, lambda got: got == body, 5)
+
+    hint = Path(os.environ["CC_TEST_LOCKED_HINT"])
+    assert plugin(await client.call("state"), "lockdevice")["enabled"]
+    assert {"kdeconnect.lock", "kdeconnect.lock.request"} <= set(peer.desktop_identity["body"]["outgoingCapabilities"])
+    await expect_packet("kdeconnect.lock.request", {"requestLocked": None})
+    await expect_packet("kdeconnect.lock", {"isLocked": False})
+    # Earlier reconnects left status packets behind, which would satisfy the checks below too early.
+    await asyncio.sleep(0.3)
+    with peer.cond:
+        peer.received[:] = [p for p in peer.received if p["type"] != "kdeconnect.lock"]
+    with subprocess.Popen([sys.executable, __file__, "--fake-logind"]) as logind:
+        try:
+            hint.write_text("1")
+            await expect_packet("kdeconnect.lock", {"isLocked": True})
+            hint.write_text("0")
+            await expect_packet("kdeconnect.lock", {"isLocked": False})
+        finally:
+            logind.terminate()
+
+    assert await client.call("session.setLocked", locked=True)
+    await expect_packet("kdeconnect.lock", {"isLocked": True})
+    peer.send("kdeconnect.lock.request", {"requestLocked": None})
+    await expect_packet("kdeconnect.lock", {"isLocked": True})
+    assert await client.call("session.setLocked", locked=False)
+    await expect_packet("kdeconnect.lock", {"isLocked": False})
+
+    peer.send("kdeconnect.lock.request", {"setLocked": True})
+    await expect_session("lock-session")
+    await expect_packet("kdeconnect.lock", {"lockResult": True})
+    log.write_text("")
+    peer.send("kdeconnect.lock.request", {"setLocked": False})
+    peer.send("kdeconnect.lock.request", {"setLocked": True})
+    await expect_session("unlock-session")
+    await expect_session("lock-session")
+    assert log.read_text().splitlines().index("unlock-session") < log.read_text().splitlines().index("lock-session")
+    await expect_packet("kdeconnect.lock", {"lockResult": True})
+
+    peer.send("kdeconnect.lock", {"isLocked": True})
+    await wait_for_device(peer.device_id, lambda d: d and d["state"].get("lockdevice") == {"remoteLocked": True})
+    assert await client.call(
+        "device.call", device=peer.device_id, plugin="lockdevice", action="set_locked", args={"locked": False}
+    )
+    await expect_packet("kdeconnect.lock.request", {"setLocked": False})
+
+    assert await client.call("device.setPluginEnabled", device=peer.device_id, plugin="lockdevice", enabled=False)
+    await asyncio.sleep(0.9)
+    log.write_text("")
+    peer.send("kdeconnect.lock.request", {"setLocked": True})
+    await asyncio.sleep(0.5)
+    assert log.read_text() == ""
+    assert await client.call("device.setPluginEnabled", device=peer.device_id, plugin="lockdevice", enabled=True)
+    print("PASS lock state reporting, remote lock and unlock, and the disabled switch", flush=True)
+
+
+async def check_remote_input(client, peer, wait_for_device):
+    async def call(plugin, action, **args):
+        return await client.call("device.call", device=peer.device_id, plugin=plugin, action=action, args=args)
+
+    async def sent(body):
+        await asyncio.to_thread(peer.wait_for, "kdeconnect.mousepad.request", lambda got: got == body, 5)
+
+    assert await call("remotecontrol", "move", dx=3.5, dy=-2)
+    await sent({"dx": 3.5, "dy": -2.0})
+    assert await call("remotecontrol", "command", body={"singleclick": True, "exec": "rm", "scroll": "yes"})
+    await sent({"singleclick": True})
+    assert not await call("remotecontrol", "command", body={"exec": "rm"})
+
+    assert await call("remotekeyboard", "send_key", special_key=12, ctrl=True)
+    await sent(
+        {"key": "", "specialKey": 12, "shift": False, "ctrl": True, "alt": False, "super": False, "sendAck": False}
+    )
+    assert await call("remotekeyboard", "send_text", text="halo")
+    await sent({"key": "halo", "sendAck": False})
+    assert not await call("remotekeyboard", "send_text", text="")
+
+    peer.send("kdeconnect.mousepad.keyboardstate", {"state": True})
+    await wait_for_device(peer.device_id, lambda d: d and d["state"].get("remotekeyboard") == {"active": True})
+    for plugin in ("remotecontrol", "remotekeyboard"):
+        assert await client.call("device.setPluginEnabled", device=peer.device_id, plugin=plugin, enabled=False)
+    try:
+        await call("remotecontrol", "move", dx=1, dy=1)
+    except RuntimeError as error:
+        assert "unavailable" in str(error)
+    else:
+        raise AssertionError("Disabled remote control still sent a packet")
+    for plugin in ("remotecontrol", "remotekeyboard"):
+        assert await client.call("device.setPluginEnabled", device=peer.device_id, plugin=plugin, enabled=True)
+    print("PASS remote pointer and keyboard, field filtering, keyboard state, and the disabled switch", flush=True)
+
+
+async def check_sftp(client, peer, wait_for_device, tcp, desktop_id):
+    async def call(action, **args):
+        return await client.call("device.call", device=peer.device_id, plugin="sftp", action=action, args=args)
+
+    async def status(condition):
+        found = await wait_for_device(peer.device_id, lambda d: d and condition(d["state"].get("sftp", {})))
+        return found["state"]["sftp"]
+
+    async def requested():
+        await asyncio.to_thread(peer.wait_for, "kdeconnect.sftp.request", lambda body: body == {"startBrowsing": True})
+
+    arguments = Path(os.environ["CC_TEST_SSHFS"])
+    opened = Path(os.environ["CC_TEST_OPENED"])
+    offer = {"user": "kdeconnect", "port": 1739, "password": "one-time", "path": "/storage", "ip": "192.0.2.1"}
+    assert (await client.call("state"))["capabilities"]["sshfs"]
+
+    assert await call("mount")
+    await requested()
+    peer.send("kdeconnect.sftp", {**offer, "user": "-oProxyCommand=sh"})
+    failed = await status(lambda s: s.get("error"))
+    assert failed["error"] == "invalid SFTP user" and not arguments.exists()
+
+    assert await call("browse")
+    await requested()
+    peer.send("kdeconnect.sftp", {**offer, "multiPaths": ["/sd", "/../etc"], "pathNames": ["SD card", "Escape"]})
+    mounted = await status(lambda s: s.get("mounted"))
+    mount = mounted["mountPoint"]
+    assert mounted["directories"] == [{"path": f"{mount}/sd", "name": "SD card"}]
+    used = arguments.read_text().splitlines()
+    assert used[0] == "kdeconnect@127.0.0.1:/" and used[-1] == "one-time"
+    async with asyncio.timeout(5):
+        while not opened.exists() or f"{mount}/sd" not in opened.read_text().splitlines():
+            await asyncio.sleep(0.05)
+    opened.write_text("")
+    assert await call("browse", path="/etc")
+    await asyncio.sleep(0.4)
+    assert opened.read_text() == ""
+
+    assert await call("unmount")
+    await status(lambda s: not s.get("mounted"))
+    assert Path(os.environ["CAELESTIA_CONNECT_MOUNTS"]).read_text() == ""
+
+    assert await call("mount")
+    await requested()
+    peer.send("kdeconnect.sftp", offer)
+    await status(lambda s: s.get("mounted"))
+    assert await client.call("device.setPluginEnabled", device=peer.device_id, plugin="sftp", enabled=False)
+    async with asyncio.timeout(5):
+        while Path(os.environ["CAELESTIA_CONNECT_MOUNTS"]).read_text():
+            await asyncio.sleep(0.05)
+    assert await client.call("device.setPluginEnabled", device=peer.device_id, plugin="sftp", enabled=True)
+
+    mounts = Path(os.environ["CAELESTIA_CONNECT_MOUNTS"])
+
+    async def mount_again():
+        assert await call("mount")
+        await requested()
+        peer.send("kdeconnect.sftp", offer)
+        await status(lambda s: s.get("mounted"))
+        assert mounts.read_text()
+
+    await mount_again()
+    disconnect(peer)
+    async with asyncio.timeout(5):
+        while mounts.read_text():
+            await asyncio.sleep(0.05)
+    await asyncio.to_thread(peer.connect_direct, tcp, desktop_id)
+    await wait_for_device(peer.device_id, lambda d: d and d["reachable"])
+
+    # The peer can give up on a link without closing it; a later connection must take over.
+    log = Path(os.environ["CAELESTIA_CONNECT_INPUT_LOG"])
+    log.write_text("")
+    peer.send("kdeconnect.mousepad.request", {"singlehold": True})
+    async with asyncio.timeout(5):
+        while "pointer 1 272 1" not in log.read_text():
+            await asyncio.sleep(0.03)
+    abandoned, peer.tls = peer.tls, None
+    await asyncio.sleep(5.5)
+    await asyncio.to_thread(peer.connect_direct, tcp, desktop_id)
+    async with asyncio.timeout(5):
+        while "pointer 1 272 0" not in log.read_text():
+            await asyncio.sleep(0.03)
+    assert await client.call(
+        "device.call", device=peer.device_id, plugin="ping", action="ping", args={"message": "replaced link"}
+    )
+    await asyncio.to_thread(peer.wait_for, "kdeconnect.ping", lambda body: body.get("message") == "replaced link", 5)
+    abandoned.close()
+    # Left mounted so that the daemon's exit has something to clean up.
+    await mount_again()
+    print("PASS file browser mount, argument validation, folder limits, and unmount on every exit path", flush=True)
+
+
+async def check_desktop_input(client, peer, wait_for_device):
+    log = Path(os.environ["CAELESTIA_CONNECT_INPUT_LOG"])
+    overlay = Path(os.environ["CC_TEST_OVERLAY"])
+
+    async def contents(path, expected):
+        try:
+            async with asyncio.timeout(5):
+                while not path.exists() or path.read_text().splitlines() != expected:
+                    await asyncio.sleep(0.03)
+        except TimeoutError:
+            raise AssertionError((expected, path.read_text() if path.exists() else None)) from None
+        path.write_text("")
+
+    def keys(*events):
+        return [f"pointer 1 {code} {value}" for code, value in events]
+
+    def tap(code, *held):
+        down = [(key, 1) for key in held]
+        return keys(*down, (code, 1), (code, 0), *[(key, 0) for key in reversed(held)])
+
+    async def switch(plugin, enabled):
+        assert await client.call("device.setPluginEnabled", device=peer.device_id, plugin=plugin, enabled=enabled)
+
+    assert (await client.call("state"))["capabilities"]["uinput"]
+    log.write_text("")
+    request = "kdeconnect.mousepad.request"
+    peer.send(request, {"dx": 1.6, "dy": -2.0})
+    peer.send(request, {"dx": 0.6, "dy": 0})
+    await contents(log, ["pointer 2 0 1", "pointer 2 1 -2", "pointer 2 0 1"])
+    peer.send(request, {"rightclick": True})
+    await contents(log, keys((273, 1), (273, 0)))
+    peer.send(request, {"scroll": True, "dy": -8})
+    await contents(log, ["pointer 2 8 -1", "pointer 2 11 -120"])
+    peer.send(request, {"key": "aB", "ctrl": True})
+    await contents(log, tap(30, 29) + tap(48, 29, 42))
+    peer.send(request, {"specialKey": 12, "sendAck": True})
+    await contents(log, tap(28))
+    await asyncio.to_thread(
+        peer.wait_for, "kdeconnect.mousepad.echo", lambda body: body == {"isAck": True, "specialKey": 12}, 5
+    )
+    clipboard = Path(os.environ["CC_TEST_CLIPBOARD"])
+    clipboard.write_text("kept")
+
+    async def pasted(text, *chunks):
+        seen = []
+        log.write_text("")
+        peer.send(request, {"key": text})
+        async with asyncio.timeout(10):
+            while log.read_text().splitlines() != tap(47, 29) * len(chunks) or clipboard.read_text() != "kept":
+                if (now := clipboard.read_bytes().decode(errors="ignore")) in chunks and now not in seen:
+                    seen.append(now)
+                await asyncio.sleep(0.005)
+        assert seen == list(chunks), [len(chunk) for chunk in seen]
+        log.write_text("")
+
+    face = "\N{GRINNING FACE}"
+    await pasted(face, face)
+    await pasted(face * 3000, face * 2048, face * 952)
+
+    # A held button must not stay down when the permission goes away.
+    peer.send(request, {"singlehold": True})
+    await contents(log, keys((272, 1)))
+    await switch("mousepad", False)
+    await contents(log, keys((272, 0)))
+    peer.send(request, {"singleclick": True})
+    await asyncio.sleep(0.3)
+    assert log.read_text() == ""
+    await switch("mousepad", True)
+    await asyncio.to_thread(peer.wait_for, "kdeconnect.mousepad.keyboardstate", lambda body: body == {"state": True}, 5)
+
+    peer.send(
+        "kdeconnect.digitizer.session",
+        {"action": "start", "width": 100, "height": 50, "resolutionX": 10, "resolutionY": 10},
+    )
+    await wait_for_device(peer.device_id, lambda d: d and d["state"].get("digitizer") == {"active": True})
+    peer.send("kdeconnect.digitizer", {"tool": "Pen", "touching": True, "x": 5, "y": 7, "pressure": 0.5})
+    await contents(
+        log,
+        [
+            "tablet 1 330 1",
+            "tablet 1 320 1",
+            "tablet 1 321 0",
+            "tablet 3 0 5",
+            "tablet 3 1 7",
+            "tablet 3 24 511",
+        ],
+    )
+    peer.send("kdeconnect.digitizer.session", {"action": "end"})
+    await wait_for_device(peer.device_id, lambda d: d and d["state"].get("digitizer") == {"active": False})
+    peer.send("kdeconnect.digitizer", {"x": 1, "y": 1})
+    await asyncio.sleep(0.3)
+    assert log.read_text() == ""
+
+    peer.send("kdeconnect.presenter", {"dx": 0.25, "dy": -0.5})
+    peer.send("kdeconnect.presenter", {"stop": True})
+    await contents(overlay, ['{"dx":0.25,"dy":-0.5}', '{"stop":true}'])
+    await switch("presenter", False)
+    await contents(overlay, ["closed"])
+    peer.send("kdeconnect.presenter", {"dx": 0.1, "dy": 0.1})
+    await asyncio.sleep(0.4)
+    assert overlay.read_text() == ""
+    await switch("presenter", True)
+    print("PASS touchpad, keyboard, drawing tablet and presentation pointer from the device", flush=True)
+
+
+async def check_large_packet(client, peer):
+    # Clipboard peers without messaging enabled still send packets past the unpaired limit.
+    for plugin in ("sms", "contacts", "telephony"):
+        assert await client.call("device.setPluginEnabled", device=peer.device_id, plugin=plugin, enabled=False)
+    peer.send("kdeconnect.unknown", {"content": "x" * 200_000})
+    peer.send("kdeconnect.lock.request", {"requestLocked": None})
+    await asyncio.to_thread(peer.wait_for, "kdeconnect.lock", lambda body: "isLocked" in body, 5)
+    for plugin in ("sms", "contacts", "telephony"):
+        assert await client.call("device.setPluginEnabled", device=peer.device_id, plugin=plugin, enabled=True)
+    print("PASS a large packet from a paired device keeps the link", flush=True)
+
+
+async def check_send_notifications(client, peer):
+    from gi.repository import Gio, GLib
+
+    bus = Gio.bus_get_sync(Gio.BusType.SESSION)
+
+    def notify(app, title, body="", hints=None, replaces=0):
+        bus.call_sync(
+            "org.freedesktop.Notifications",
+            "/org/freedesktop/Notifications",
+            "org.freedesktop.Notifications",
+            "Notify",
+            GLib.Variant("(susssasa{sv}i)", (app, replaces, "", title, body, [], hints or {}, -1)),
+            None,
+            Gio.DBusCallFlags.NONE,
+            2000,
+            None,
+        )
+
+    def forwarded():
+        with peer.cond:
+            return [p for p in peer.received if p["type"] == "kdeconnect.notification"]
+
+    async def configure(key, value):
+        assert await client.call(
+            "device.setPluginSetting", device=peer.device_id, plugin="sendnotifications", key=key, value=value
+        )
+
+    async def arrival(title, timeout=5):
+        return await asyncio.to_thread(
+            peer.wait_for, "kdeconnect.notification", lambda body: body["title"] == title, timeout
+        )
+
+    found = next(d for d in (await client.call("state"))["devices"] if d["id"] == peer.device_id)
+    offered = next(p for p in found["plugins"] if p["id"] == "sendnotifications")
+    assert not offered["enabled"]
+    assert offered["values"] == {
+        "persistentOnly": False,
+        "includeBody": True,
+        "syncIcons": True,
+        "minUrgency": 0,
+        "blockedApps": "",
+    }
+    notify("Mail", "Before enabling")
+    await asyncio.sleep(0.4)
+    assert not forwarded()
+
+    assert await client.call("device.setPluginEnabled", device=peer.device_id, plugin="sendnotifications", enabled=True)
+    async with asyncio.timeout(6):
+        while True:
+            notify("Mail", "Warm up")
+            try:
+                await arrival("Warm up", 0.3)
+                break
+            except TimeoutError:
+                pass
+    await asyncio.sleep(0.4)
+    with peer.cond:
+        peer.received[:] = [p for p in peer.received if p["type"] != "kdeconnect.notification"]
+
+    await configure("blockedApps", "Spam\n  noisy  ")
+    await configure("minUrgency", 1)
+    notify("Caelestia Connect", "Own popup")
+    notify("Phone app", "Mirrored", hints={"x-kdeconnect-source-device": GLib.Variant("s", "phone")})
+    notify("NOISY", "Blocked")
+    notify("Mail", "Quiet", hints={"urgency": GLib.Variant("y", 0)})
+    notify("Mail", "Markup", "<b>bold</b> 1 < 2", hints={"urgency": GLib.Variant("y", 2)})
+    markup = await arrival("Markup")
+    assert markup["body"]["text"] == "bold 1 < 2" and markup["body"]["appName"] == "Mail"
+    assert markup["body"]["ticker"] == "Markup: bold 1 < 2"
+    await asyncio.sleep(0.4)
+    assert not forwarded(), forwarded()
+
+    icon = Path(os.environ["CC_TEST_RING"]).parent / "forwarded-icon.png"
+    icon.write_bytes(b"\x89PNG\r\n\x1a\n" + b"icon" * 100)
+    notify("Mail", "With icon", hints={"image-path": GLib.Variant("s", f"file://{icon}")})
+    announced = await arrival("With icon")
+    assert await asyncio.to_thread(peer.fetch_payload, announced) == icon.read_bytes()
+
+    await configure("includeBody", False)
+    notify("Mail", "Replaced", "secret", replaces=7)
+    replaced = await arrival("Replaced")
+    assert replaced["body"]["id"] == "7" and "text" not in replaced["body"]
+
+    assert await client.call("device.call", device=peer.device_id, plugin="sendnotifications", action="test")
+    await arrival("Test notification")
+    assert await client.call(
+        "device.setPluginEnabled", device=peer.device_id, plugin="sendnotifications", enabled=False
+    )
+    await asyncio.sleep(0.5)
+    notify("Mail", "After disabling")
+    await asyncio.sleep(0.5)
+    assert not forwarded()
+    print("PASS desktop notification forwarding, filters, icons, echo protection, and the disabled switch", flush=True)
 
 
 async def check_android(client, peer, wait_for_device, root, gtk_action):
@@ -1518,6 +1945,40 @@ async def check_commands(client, peer, certificate, desktop_id, tcp, wait_for_de
     assert not await action("runcommand", "remove_command", key=key)
     assert await wait_packet(info, lambda body: list(json.loads(body["commandList"])) == ["fixture"])
 
+    key = await action("runcommand", "add_command", name="Survivor", command="sleep 20")
+    peer.send(request, {"key": key})
+    started = await wait_packet(output, lambda body: body.get("command") == "sleep 20")
+    disconnect(peer)
+    await wait_for_device(peer.device_id, lambda d: d and not d["reachable"])
+    await asyncio.to_thread(peer.connect_direct, tcp, desktop_id)
+    await wait_for_device(peer.device_id, lambda d: d and d["reachable"])
+    peer.send(request, {"stop": True})
+    finished = await wait_packet(
+        output, lambda body, run=started["id"]: body.get("id") == run and body.get("commandFinished")
+    )
+    assert finished["exitCode"] == 130
+    assert await action("runcommand", "remove_command", key=key)
+
+    # Output past the cap must not stop the script, nor may a background program delay or lose its exit status.
+    done = Path(os.environ["XDG_RUNTIME_DIR"]) / "chatty-command"
+    for name, script in (
+        ("Chatty", f"head -c 200000 /dev/zero | tr '\\0' x && touch {shlex.quote(str(done))}"),
+        ("Launcher", "sleep 30 & echo launched"),
+    ):
+        key = await action("runcommand", "add_command", name=name, command=script)
+        peer.send(request, {"key": key})
+        started = await wait_packet(
+            output, lambda body, sent=script: body.get("commandStarted") and body.get("command") == sent
+        )
+        finished = await wait_packet(
+            output, lambda body, run=started["id"]: body.get("id") == run and body.get("commandFinished")
+        )
+        assert finished["exitCode"] == 0, (name, finished)
+        assert await action("runcommand", "remove_command", key=key)
+    assert done.exists()
+    with peer.cond:
+        peer.received[:] = [p for p in peer.received if p["type"] not in (info, output)]
+
     peer.send(
         info,
         {
@@ -2111,6 +2572,31 @@ else:
     os.environ["CC_TEST_AUDIO"] = str(audio)
 
 
+def fake_logind() -> None:
+    from gi.repository import Gio, GLib
+
+    session = "/org/freedesktop/login1/session/_37"
+    nodes = Gio.DBusNodeInfo.new_for_xml(
+        '<node><interface name="org.freedesktop.login1.Manager"><method name="GetSession">'
+        '<arg type="s" direction="in"/><arg type="o" direction="out"/></method></interface>'
+        '<interface name="org.freedesktop.login1.Session"><property name="LockedHint" type="b" access="read"/>'
+        "</interface></node>"
+    )
+    bus = Gio.bus_get_sync(Gio.BusType.SESSION)
+
+    def call(_bus, _sender, _path, _interface, _method, parameters, invocation):
+        assert parameters.unpack() == ("7",)
+        invocation.return_value(GLib.Variant("(o)", (session,)))
+
+    def locked(*_args):
+        return GLib.Variant("b", Path(os.environ["CC_TEST_LOCKED_HINT"]).read_text() == "1")
+
+    bus.register_object("/org/freedesktop/login1", nodes.interfaces[0], call, None, None)
+    bus.register_object(session, nodes.interfaces[1], None, locked, None)
+    Gio.bus_own_name_on_connection(bus, "org.freedesktop.login1", Gio.BusNameOwnerFlags.NONE, None, None)
+    GLib.MainLoop().run()
+
+
 def run_isolated(binary: Path, root: Path, check_gtk: bool) -> None:
     os.environ.update(
         XDG_CONFIG_HOME=str(root / "config"),
@@ -2165,6 +2651,45 @@ else:
     ring.chmod(0o700)
     (clipboard_tools / "pw-play").symlink_to(ring)
     os.environ["CC_TEST_RING"] = str(root / "ring.log")
+    loginctl = clipboard_tools / "loginctl"
+    loginctl.write_text('#!/bin/sh\nprintf "%s\\n" "$@" >>"$CC_TEST_LOGINCTL"\n')
+    loginctl.chmod(0o700)
+    os.environ["CC_TEST_LOGINCTL"] = str(root / "loginctl.log")
+    os.environ["CC_TEST_LOCKED_HINT"] = str(root / "locked-hint")
+    sshfs = clipboard_tools / "sshfs"
+    sshfs.write_text(
+        f"#!{sys.executable}\n"
+        """import os
+import sys
+import time
+from pathlib import Path
+
+password = sys.stdin.readline()
+Path(os.environ["CC_TEST_SSHFS"]).write_text("\\n".join([*sys.argv[1:], password.strip()]))
+with open(os.environ["CAELESTIA_CONNECT_MOUNTS"], "a") as mounts:
+    mounts.write(f"stub {sys.argv[2]} fuse rw 0 0\\n")
+time.sleep(60)
+"""
+    )
+    fusermount = clipboard_tools / "fusermount3"
+    fusermount.write_text('#!/bin/sh\n: >"$CAELESTIA_CONNECT_MOUNTS"\n')
+    opener = clipboard_tools / "xdg-open"
+    opener.write_text('#!/bin/sh\nprintf "%s\\n" "$1" >>"$CC_TEST_OPENED"\n')
+    for stub in (sshfs, fusermount, opener):
+        stub.chmod(0o700)
+    (root / "mounts").write_text("")
+    os.environ["CAELESTIA_CONNECT_MOUNTS"] = str(root / "mounts")
+    os.environ["CC_TEST_SSHFS"] = str(root / "sshfs.args")
+    os.environ["CC_TEST_OPENED"] = str(root / "opened.log")
+    client_stub = clipboard_tools / "client-stub"
+    client_stub.write_text(
+        '#!/bin/sh\nif [ "$1" = --presenter ]; then cat >>"$CC_TEST_OVERLAY"; echo closed >>"$CC_TEST_OVERLAY"; fi\n'
+    )
+    client_stub.chmod(0o700)
+    os.environ["CAELESTIA_CONNECT_UI"] = str(client_stub)
+    os.environ["CC_TEST_OVERLAY"] = str(root / "overlay.log")
+    assert os.environ["CAELESTIA_CONNECT_INPUT_LOG"]
+    os.environ["XDG_SESSION_ID"] = "7"
     os.environ.pop("WAYLAND_DISPLAY", None)
     os.environ.setdefault("DISPLAY", ":99")
     os.environ["PATH"] = str(clipboard_tools) + os.pathsep + os.environ["PATH"]
@@ -2185,6 +2710,8 @@ else:
         peer.outgoing_capabilities.append("kdeconnect.systemvolume")
         peer.incoming_capabilities.append("kdeconnect.runcommand.request")
         peer.outgoing_capabilities.extend(["kdeconnect.runcommand", "kdeconnect.runcommand.output"])
+        for capabilities in (peer.incoming_capabilities, peer.outgoing_capabilities):
+            capabilities.extend(["kdeconnect.lock", "kdeconnect.lock.request"])
         seed_messages(peer)
         device_config = CONFIG_DIR / "devices" / peer.device_id / "config.json"
         device_config.parent.mkdir(parents=True, exist_ok=True)
@@ -2241,6 +2768,7 @@ else:
                         watcher.wait(timeout=5)
 
             assert not IPC_SOCKET.exists()
+            assert Path(os.environ["CAELESTIA_CONNECT_MOUNTS"]).read_text() == "", "mount survived the daemon"
             trust = CONFIG_DIR / "trusted_devices.json"
             assert trust.stat().st_mode & 0o777 == 0o600
             assert set(json.loads(trust.read_text())) == {newcomer.device_id}
@@ -2256,6 +2784,23 @@ else:
             peer_config = Path("devices") / peer.device_id / "config.json"
             previous = json.loads(saved.pop(peer_config, b"{}"))
             previous.setdefault("plugins", {})["ping"] = True
+            previous["plugins"].update(
+                lockdevice=True,
+                sendnotifications=False,
+                sms=True,
+                contacts=True,
+                telephony=True,
+                remotecontrol=True,
+                remotekeyboard=True,
+                sftp=True,
+                mousepad=True,
+                presenter=True,
+            )
+            previous.setdefault("pluginSettings", {})["sendnotifications"] = {
+                "blockedApps": "Spam\n  noisy  ",
+                "minUrgency": 1,
+                "includeBody": False,
+            }
             previous["plugins"]["mprisremote"] = True
             previous["plugins"]["mpriscontrol"] = True
             previous["plugins"]["systemvolume"] = True
@@ -2847,16 +3392,22 @@ def main() -> int:
     parser.add_argument("--mpris-fixture", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--cover-url", help=argparse.SUPPRESS)
     parser.add_argument("--tray-watcher", type=Path, help=argparse.SUPPRESS)
+    parser.add_argument("--fake-logind", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.gtk_device:
         return run_gtk(args.gtk_device, args.gtk_action)
     if args.mpris_fixture:
         run_mpris_fixture(args.mpris_fixture, args.cover_url)
         return 0
+    if args.fake_logind:
+        fake_logind()
+        return 0
     if args.tray_watcher:
         run_tray_watcher(args.tray_watcher)
         return 0
     binary = args.binary.resolve(strict=True)
+    # Never let a daemon under test reach /dev/uinput, which no namespace isolates.
+    os.environ.setdefault("CAELESTIA_CONNECT_INPUT_LOG", os.path.join(tempfile.gettempdir(), f"cc-input-{os.getpid()}"))
     if args.isolated:
         run_isolated(binary, args.isolated, args.gtk)
         return 0

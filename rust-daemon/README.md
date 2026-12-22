@@ -50,7 +50,15 @@ The Notifications page shows phone notifications and supports actions, replies, 
 
 Rust starts scrcpy for **Mirror screen** and **Phone camera** in the existing GTK app. Pair the phone in Caelestia Connect and authorize USB or wireless debugging. Screen power controls keep the mirroring session open, including when scrcpy creates a virtual display. The camera preview follows phone rotation and uses the saved front or rear camera setting. These controls also work over USB when the paired phone is offline in Caelestia Connect.
 
-The Python daemon still provides Bluetooth data transport, sending desktop notifications to the phone, SFTP browsing, remote input and presentation controls, device locking, the system-wide virtual webcam, and virtual monitors.
+**Lock device** reports this computer's lock state and lets a paired device that sends the KDE Connect lock packets lock or unlock it through `loginctl`, with the Caelestia shell lock as a fallback. It is on by default, so switch it off for any device that should not be able to unlock this computer.
+
+**Send notifications** forwards this computer's notifications to a paired phone and is off by default. The daemon monitors the session bus only while a connected device has it enabled. Its settings filter by urgency, application, and persistence, and control whether the body and PNG icons are sent.
+
+**Remote control** and **Remote keyboard** drive the paired device's pointer and type on it. **Remote filesystem browser** mounts the phone's storage with `sshfs` under the runtime directory and unmounts it on request, disconnect, disable, or daemon exit.
+
+**Virtual input**, **Drawing tablet**, and **Presentation remote** let the phone act as this computer's touchpad, keyboard, pen, and laser pointer. The first two need write access to `/dev/uinput` ([udev rule](../README.md#remote-input-permissions-uinput)). Typing follows the active Hyprland layout; characters missing from it are pasted through the clipboard.
+
+The Python daemon still provides Bluetooth data transport, shared mouse and keyboard, the system-wide virtual webcam, and virtual monitors.
 
 ## Install the Rust user service
 

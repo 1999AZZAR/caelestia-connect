@@ -122,6 +122,19 @@ fn finish(link: &mut Link, error: &'static str) {
 }
 
 impl State {
+    /// Tells a peer that still believes it is paired that this computer forgot it.
+    pub fn notify_unpaired(&self, id: &str, serial: u64) -> bool {
+        let links = self.links.lock().unwrap();
+        if links.trust.get(id).is_some() {
+            return false;
+        }
+        links
+            .active
+            .get(id)
+            .filter(|link| link.serial == serial && link.pending.is_none())
+            .is_some_and(|link| send(link, false, None).is_ok())
+    }
+
     pub fn pair_command(&self, id: &str, command: PairCommand) -> Result<bool> {
         let mut links = self.links.lock().unwrap();
         let was_paired = links.trust.get(id).is_some();
@@ -143,6 +156,8 @@ impl State {
             self.start_notifications(id);
             self.request_remote_sinks(id);
             self.start_commands(id);
+            self.start_lock(id);
+            self.start_input(id);
         }
         self.changed();
         result
@@ -245,6 +260,8 @@ impl State {
             self.start_notifications(id);
             self.request_remote_sinks(id);
             self.start_commands(id);
+            self.start_lock(id);
+            self.start_input(id);
         }
         self.changed();
         result

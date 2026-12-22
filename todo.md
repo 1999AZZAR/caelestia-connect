@@ -6,14 +6,14 @@ Baseline `acae300` on `origin/main`. Rust runs the background service. The exist
 
 | Python plugin registry | Count |
 | --- | ---: |
-| Main workflows available in Rust | 20 |
+| Main workflows available in Rust | 28 |
 | Partial Rust implementation | 1 |
-| Python-only | 10 |
-| Total with some Rust support | 21 of 31 (68%) |
+| Python-only | 2 |
+| Total with some Rust support | 29 of 31 (94%) |
 
 The counts follow the Python plugin registry. Check a plugin when its tracked workflow works in Rust and its verification is recorded. [Python plugin registry](caelestia_connect/plugins/__init__.py)
 
-**Next small candidates** are sending desktop notifications to the phone and reporting this computer's lock state.
+**Next candidate** is shared mouse and keyboard (`shareinputdevices`), which needs pointer capture at a screen edge on top of the existing `uinput` backend.
 
 ## Shared groundwork
 
@@ -30,6 +30,10 @@ The counts follow the Python plugin registry. Check a plugin when its tracked wo
 - [x] `contacts` · Sync contacts and reuse the existing vCard cache.
 - [x] `findmyphone` · Ring the paired phone from the desktop.
 - [x] `findthisdevice` · Ring this computer from the paired phone, with a custom sound, automatic unmute, and stop from the overview, the notification, or another request.
+- [x] `lockdevice` · Report this computer's lock state, lock or unlock it from a paired device that sends the lock packets, and lock a paired computer.
+- [x] `mousepad` · Use the phone as a desktop touchpad and keyboard, following the Hyprland keyboard layout.
+- [x] `digitizer` · Handle drawing-tablet input and pressure.
+- [x] `presenter` · Show the presentation pointer using the existing GTK overlay.
 - [x] `mpriscontrol` · Let the phone control desktop media players.
 - [x] `mprisremote` · Show and control phone playback, including album art and desktop MPRIS export.
 - [x] `notifications` · Receive phone notifications with actions, replies, and dismissal.
@@ -37,9 +41,13 @@ The counts follow the Python plugin registry. Check a plugin when its tracked wo
 - [x] `phoneaudio` · Switch Bluetooth audio playback between the phone and desktop.
 - [x] `ping` · Ping paired devices and show incoming pings.
 - [x] `remotecommands` · List and trigger commands published by the paired device.
+- [x] `remotecontrol` · Control the paired device's pointer from the desktop.
+- [x] `remotekeyboard` · Type on the paired device with the desktop keyboard.
 - [x] `remotesystemvolume` · Show and control audio outputs on the paired device.
 - [x] `runcommand` · Manage predefined desktop commands and report their output and exit status.
 - [x] `screensaver_inhibit` · Keep the desktop awake while an enabled device is connected.
+- [x] `sendnotifications` · Send desktop notifications to the phone with filters and PNG icons. Off by default.
+- [x] `sftp` · Browse phone storage through SSHFS and unmount on disconnect, disable, or exit.
 - [x] `share` · Transfer files and folders and share links and text.
 - [x] `sms` · Read conversations, send SMS/MMS, and handle attachments with the existing history and cache.
 - [x] `systemvolume` · Let the paired device control desktop outputs and the default sink.
@@ -51,24 +59,19 @@ The counts follow the Python plugin registry. Check a plugin when its tracked wo
 
 ## Python-only plugins
 
-### Desktop controls and integration
-
-- [ ] `lockdevice` · Report lock state and support the existing session-control workflow.
-- [ ] `sendnotifications` · Send desktop notifications to the phone.
-- [ ] `sftp` · Browse phone storage through SFTP/SSHFS.
-
 ### Remote input and displays
 
-- [ ] `mousepad` · Use the phone as a desktop touchpad and keyboard.
-- [ ] `remotekeyboard` · Type on the phone with the desktop keyboard.
-- [ ] `remotecontrol` · Control the paired device from the desktop.
-- [ ] `presenter` · Control slides and the presentation pointer.
-- [ ] `digitizer` · Handle drawing-tablet input and pressure.
 - [ ] `shareinputdevices` · Share mouse and keyboard input across screen edges.
 - [ ] `virtualmonitor` · Extend the desktop onto a paired device.
 
 ## Verification
 
+- [x] Lock state, lock and unlock requests, notification forwarding, remote input, and SFTP argument checks and mounting pass the Rust integration suite with and without GTK, using a simulated peer and stubbed `loginctl` and `sshfs`.
+- [x] Unit tests cover the per-address handshake and unpaired limits, idle unpaired eviction, link replacement, SMS archive trimming, and SFTP offer validation.
+- [x] Touchpad, keyboard, pen, and presentation packets pass the suite against a recorded input sink and a stub overlay. No events reached a real `uinput` device. Separately, the kernel accepted both virtual devices, and the overlay launcher ran and exited under Xvfb.
+- [ ] Verify real `uinput` devices and the pointer overlay on Hyprland, including non-US layouts.
+- [ ] Verify reconnect behaviour with the real phone. Link replacement and the reply to an unpaired device's traffic changed.
+- [ ] Verify notification forwarding, remote input, and SFTP browsing with the real paired phone, and locking with a real desktop session and a peer that supports it.
 - [x] `acae300` passed 35 Python tests, Clippy, Ruff, and the Rust integration suite with and without GTK.
 - [x] Verified the installed Rust daemon with the real paired Android device. The tray battery reading matched the phone, and all three pairings were preserved.
 - [x] Verified reconnection, scrcpy launch options, screen power, camera rotation, and the mirror switch with simulated peers and command-line tools.

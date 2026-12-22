@@ -44,6 +44,8 @@ impl State {
             messages::FRAME_LIMIT
         } else if links.call_link(id, Some(serial)).is_some() {
             super::telephony::FRAME_LIMIT
+        } else if links.trust.get(id).is_some() && !links.blocked.contains(id) {
+            wire::PAIRED_FRAME_LIMIT
         } else {
             wire::FRAME_LIMIT
         }

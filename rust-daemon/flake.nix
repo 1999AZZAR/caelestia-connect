@@ -9,18 +9,20 @@
       in {
         default = pkgs.rustPlatform.buildRustPackage {
           pname = "caelestia-connectd-rust";
-          version = "1.2.0";
+          version = "1.3.0";
           src = pkgs.lib.cleanSource ./.;
           cargoLock.lockFile = ./Cargo.lock;
           nativeBuildInputs = [ pkgs.pkg-config ];
-          buildInputs = [ pkgs.dbus pkgs.openssl ];
+          buildInputs = [ pkgs.dbus pkgs.openssl pkgs.libxkbcommon ];
+          # The layout tests compile real keymaps.
+          XKB_CONFIG_ROOT = "${pkgs.xkeyboard_config}/share/X11/xkb";
         };
       });
     devShells = nixpkgs.lib.genAttrs [ "x86_64-linux" "aarch64-linux" ] (system:
       let pkgs = import nixpkgs { inherit system; };
       in {
         default = pkgs.mkShell {
-          packages = with pkgs; [ cargo rustc rustfmt clippy pkg-config dbus openssl ];
+          packages = with pkgs; [ cargo rustc rustfmt clippy pkg-config dbus openssl libxkbcommon ];
         };
       });
   };

@@ -14,7 +14,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     net::{Ipv4Addr, SocketAddr, SocketAddrV4},
     pin::Pin,
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::Duration,
 };
 use tokio::{
@@ -22,11 +22,13 @@ use tokio::{
     net::{TcpListener, TcpSocket, TcpStream, UdpSocket},
     sync::{Semaphore, mpsc},
     task::JoinSet,
-    time::{Instant, MissedTickBehavior, interval, sleep_until, timeout},
+    time::{Instant, MissedTickBehavior, interval, sleep, sleep_until, timeout},
 };
 use tokio_openssl::SslStream;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const ACCEPT_BACKOFF: Duration = Duration::from_millis(200);
+const HANDSHAKES_PER_SOURCE: usize = 4;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const RETRY_INTERVAL: Duration = Duration::from_secs(2);
 const RETRY_LIMIT: Duration = Duration::from_secs(60);
@@ -65,6 +67,42 @@ fn remember_discovery(
     }
 }
 
+/// Keeps one LAN host from holding every inbound handshake slot.
+#[derive(Clone, Default)]
+struct PendingSources(Arc<Mutex<BTreeMap<Ipv4Addr, usize>>>);
+
+struct PendingSource {
+    sources: PendingSources,
+    address: Ipv4Addr,
+}
+
+impl PendingSources {
+    fn claim(&self, address: Ipv4Addr) -> Option<PendingSource> {
+        let mut pending = self.0.lock().unwrap();
+        let count = pending.entry(address).or_default();
+        if *count >= HANDSHAKES_PER_SOURCE && !address.is_loopback() {
+            return None;
+        }
+        *count += 1;
+        Some(PendingSource {
+            sources: self.clone(),
+            address,
+        })
+    }
+}
+
+impl Drop for PendingSource {
+    fn drop(&mut self) {
+        let mut pending = self.sources.0.lock().unwrap();
+        if let Some(count) = pending.get_mut(&self.address) {
+            *count -= 1;
+            if *count == 0 {
+                pending.remove(&self.address);
+            }
+        }
+    }
+}
+
 struct Retry {
     address: SocketAddrV4,
     next: Instant,
@@ -90,6 +128,11 @@ pub async fn run(
     mut refresh: mpsc::Receiver<Option<Ipv4Addr>>,
 ) -> Result<()> {
     let handshakes = Arc::new(Semaphore::new(16));
+    let dials = Arc::new(Semaphore::new(16));
+    let pending_sources = PendingSources::default();
+    // Separate from inbound slots, so spoofed announcements cannot shut a real device out.
+    let stranger_sources = PendingSources::default();
+    let stranger_dials = Arc::new(Semaphore::new(8));
     let mut jobs = JoinSet::new();
     let mut dialing = BTreeSet::new();
     let (dial_finished, mut dial_completions) = mpsc::unbounded_channel();
@@ -192,13 +235,22 @@ pub async fn run(
                 (targets, false)
             }
             result = listener.accept() => {
-                let (stream, address) = result.context("accept TCP connection")?;
+                let (stream, address) = match result {
+                    Ok(accepted) => accepted,
+                    Err(error) => {
+                        eprintln!("Could not accept a TCP connection: {error}");
+                        sleep(ACCEPT_BACKOFF).await;
+                        continue;
+                    }
+                };
                 let SocketAddr::V4(address) = address else { continue; };
+                let Some(source) = pending_sources.claim(*address.ip()) else { continue; };
                 let Ok(permit) = handshakes.clone().try_acquire_owned() else { continue; };
                 let state = state.clone();
                 jobs.spawn(async move {
                     let established = timeout(HANDSHAKE_TIMEOUT, incoming(&state, stream)).await;
                     drop(permit);
+                    drop(source);
                     if let Ok(Ok((identity, stream))) = established {
                         let _ = serve_link(&state, identity, stream, *address.ip(), None).await;
                     }
@@ -238,7 +290,19 @@ pub async fn run(
             if remembered && last_retry.is_some_and(|retry| retry.next > now) {
                 continue;
             }
-            let Ok(permit) = handshakes.clone().try_acquire_owned() else {
+            // Announcements are unauthenticated, so strangers share their address's handshake budget.
+            let source = if state.has_pairing(&id) {
+                None
+            } else {
+                let (Some(source), Ok(share)) = (
+                    stranger_sources.claim(*address.ip()),
+                    stranger_dials.clone().try_acquire_owned(),
+                ) else {
+                    continue;
+                };
+                Some((source, share))
+            };
+            let Ok(permit) = dials.clone().try_acquire_owned() else {
                 break;
             };
             if remembered {
@@ -274,6 +338,7 @@ pub async fn run(
                 .ok()
                 .flatten();
                 drop(permit);
+                drop(source);
                 let _ = dial_finished.send((id, established.is_some()));
                 if let Some((address, identity, stream)) = established {
                     let _ = serve_link(
@@ -473,6 +538,7 @@ async fn serve_link(
     )?;
     let mut buffer = Vec::new();
     let online_since = Instant::now();
+    let mut told_unpaired = false;
     let reason = loop {
         tokio::select! {
             received = wire::read_frame(&mut stream, &mut buffer, state.network_frame_limit(&id, serial)) => {
@@ -482,6 +548,9 @@ async fn serve_link(
                     Err(error) => break format!("could not read from the peer: {error:#}"),
                 };
                 if let Ok(packet) = serde_json::from_slice::<Packet>(&frame) {
+                    if packet.kind != PAIR && !told_unpaired {
+                        told_unpaired = state.notify_unpaired(&id, serial);
+                    }
                     if packet.kind == PAIR {
                         if let Err(error) = state.peer_pair(&id, serial, &packet.body) {
                             break format!("pairing update failed: {error:#}");
@@ -500,6 +569,15 @@ async fn serve_link(
                         state.receive_notification(&id, serial, packet);
                     } else if packet.kind == crate::state::telephony::EVENT {
                         state.receive_call(&id, serial, &packet.body).await;
+                    } else if matches!(packet.kind.as_str(), crate::state::lock::STATUS | crate::state::lock::REQUEST) {
+                        state.receive_lock(&id, serial, &packet);
+                    } else if matches!(packet.kind.as_str(), crate::state::remote::REQUEST
+                        | crate::input::PEN | crate::input::PEN_SESSION | crate::input::PRESENTATION) {
+                        state.receive_input(&id, serial, packet);
+                    } else if packet.kind == crate::sftp::INFO {
+                        state.receive_sftp(&id, serial, &packet);
+                    } else if packet.kind == crate::state::remote::KEYBOARD_STATE {
+                        state.receive_keyboard_state(&id, serial, &packet);
                     } else if packet.kind == crate::audio::INFO {
                         state.receive_remote_sinks(&id, serial, packet.body);
                     } else if packet.kind == crate::audio::REQUEST {
@@ -538,4 +616,22 @@ async fn serve_link(
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_host_cannot_hold_every_handshake() {
+        let sources = PendingSources::default();
+        let host = Ipv4Addr::new(192, 0, 2, 7);
+        let mut held: Vec<_> = (0..HANDSHAKES_PER_SOURCE)
+            .map(|_| sources.claim(host).expect("free slot"))
+            .collect();
+        assert!(sources.claim(host).is_none());
+        assert!(sources.claim(Ipv4Addr::new(192, 0, 2, 8)).is_some());
+        held.pop();
+        assert!(sources.claim(host).is_some());
+    }
 }

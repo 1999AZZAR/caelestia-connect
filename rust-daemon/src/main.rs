@@ -5,7 +5,9 @@ mod commands;
 mod config;
 mod desktop;
 mod findthisdevice;
+mod forward;
 mod idle;
+mod input;
 mod ipc;
 mod lan;
 mod mdns;
@@ -13,6 +15,8 @@ mod media;
 mod messaging;
 mod notifications;
 mod phone_audio;
+mod session;
+mod sftp;
 mod share;
 mod state;
 mod transfers;
@@ -117,6 +121,7 @@ async fn main() -> Result<()> {
     let (audio, volume_requests) = mpsc::channel(32);
     let (messaging, message_requests) = std::sync::mpsc::sync_channel(16);
     let (notifications, popups) = mpsc::channel(32);
+    let (input, input_jobs) = mpsc::channel(256);
     let state = Arc::new(state::State::new(
         config,
         trust,
@@ -128,6 +133,7 @@ async fn main() -> Result<()> {
             messaging,
             popups: notifications,
             audio,
+            input,
         },
     ));
     let (refresh, scan) = mpsc::channel(1);
@@ -158,6 +164,9 @@ async fn main() -> Result<()> {
         result = ipc::run(ipc, uid, state.clone(), refresh) => result,
         _ = state.expire_pairings() => Ok(()),
         _ = state.report_battery() => Ok(()),
+        _ = session::run(&state) => Ok(()),
+        _ = forward::run(&state) => Ok(()),
+        _ = input::run(&state, input_jobs) => Ok(()),
         _ = state.run_clipboard() => Ok(()),
         _ = clipboard::run(state.clone()) => Ok(()),
         _ = state.expire_idle_media() => Ok(()),
@@ -171,6 +180,7 @@ async fn main() -> Result<()> {
         result = signal::ctrl_c() => result.context("listen for SIGINT"),
         _ = terminate.recv() => Ok(()),
     };
+    state.sftp.shutdown().await;
     drop(background_alive);
     tokio::try_join!(audio_worker, idle_worker, android_worker)?;
     result
