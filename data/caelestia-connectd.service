@@ -5,6 +5,7 @@ After=graphical-session.target
 
 [Service]
 Type=simple
+ExecStartPre=/bin/sh -c 'i=0; while [ "$i" -lt 300 ]; do for socket in "%t"/wayland-* /tmp/.X11-unix/X*; do [ -S "$socket" ] && exit 0; done; i=$((i+1)); sleep 0.1; done; exit 0'
 ExecStart=@BIN@/caelestia-connectd
 Restart=on-failure
 RestartSec=3

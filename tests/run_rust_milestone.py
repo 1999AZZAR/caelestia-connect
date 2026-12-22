@@ -2437,10 +2437,12 @@ def run_wayland_isolated(binary: Path, root: Path, check_gtk: bool) -> None:
         DBUS_SYSTEM_BUS_ADDRESS=os.environ["DBUS_SESSION_BUS_ADDRESS"],
         NO_PROXY="127.0.0.1",
         no_proxy="127.0.0.1",
-        WAYLAND_DISPLAY="wayland-test",
     )
     os.environ.pop("DISPLAY", None)
+    os.environ.pop("WAYLAND_DISPLAY", None)
     (root / "run").mkdir(mode=0o700)
+    wayland_socket = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    wayland_socket.bind(str(root / "run" / "wayland-0"))
     clipboard, clipboard_type, targets, tools = setup_fake_wl_clipboard(root)
     os.environ["PATH"] = str(tools) + os.pathsep + os.environ["PATH"]
     from caelestia_connect.cli import Client
@@ -2616,6 +2618,7 @@ def run_wayland_isolated(binary: Path, root: Path, check_gtk: bool) -> None:
         )
     finally:
         disconnect(peer)
+        wayland_socket.close()
         shutil.rmtree(peer.tmp)
 
 

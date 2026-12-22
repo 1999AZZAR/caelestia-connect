@@ -3,8 +3,8 @@ use anyhow::{Context, Result, bail, ensure};
 use percent_encoding::{AsciiSet, CONTROLS, percent_encode};
 use std::{
     env,
-    os::unix::fs::PermissionsExt,
-    path::Path,
+    os::unix::fs::{FileTypeExt, PermissionsExt},
+    path::{Path, PathBuf},
     process::Stdio,
     sync::{
         Arc,
@@ -108,12 +108,84 @@ fn installed(binary: &str) -> bool {
     })
 }
 
+fn wayland_display_in(runtime: &Path) -> Option<String> {
+    let mut names = std::fs::read_dir(runtime)
+        .ok()?
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let name = entry.file_name().into_string().ok()?;
+            if !name.starts_with("wayland-") || name.ends_with(".lock") {
+                return None;
+            }
+            entry.file_type().ok()?.is_socket().then_some(name)
+        })
+        .collect::<Vec<_>>();
+    names.sort();
+    names.into_iter().next()
+}
+
+fn wayland_display() -> Option<String> {
+    env::var("WAYLAND_DISPLAY")
+        .ok()
+        .filter(|display| !display.is_empty())
+        .or_else(|| {
+            let runtime = env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from)?;
+            wayland_display_in(&runtime)
+        })
+}
+
+fn x11_display() -> Option<String> {
+    env::var("DISPLAY")
+        .ok()
+        .filter(|display| !display.is_empty())
+        .or_else(|| {
+            let mut numbers = std::fs::read_dir("/tmp/.X11-unix")
+                .ok()?
+                .filter_map(Result::ok)
+                .filter_map(|entry| {
+                    let name = entry.file_name().into_string().ok()?;
+                    let number = name.strip_prefix('X')?.parse::<u32>().ok()?;
+                    entry.file_type().ok()?.is_socket().then_some(number)
+                })
+                .collect::<Vec<_>>();
+            numbers.sort_unstable();
+            numbers
+                .into_iter()
+                .next()
+                .map(|number| format!(":{number}"))
+        })
+}
+
+fn backend_command(kind: Clipboard, binary: &str) -> Command {
+    let mut command = Command::new(binary);
+    match kind {
+        Clipboard::Wayland => {
+            if env::var_os("WAYLAND_DISPLAY").is_none_or(|display| display.is_empty())
+                && let Some(display) = wayland_display()
+            {
+                command.env("WAYLAND_DISPLAY", display);
+            }
+        }
+        Clipboard::X11 => {
+            if env::var_os("DISPLAY").is_none_or(|display| display.is_empty())
+                && let Some(display) = x11_display()
+            {
+                command.env("DISPLAY", display);
+            }
+        }
+    }
+    command
+}
+
 impl Clipboard {
     pub fn detect() -> Option<Self> {
-        if env::var_os("WAYLAND_DISPLAY").is_some() && installed("wl-copy") && installed("wl-paste")
-        {
+        let wayland = env::var_os("WAYLAND_DISPLAY").is_some_and(|display| !display.is_empty())
+            || wayland_display().is_some();
+        let x11 = env::var_os("DISPLAY").is_some_and(|display| !display.is_empty())
+            || x11_display().is_some();
+        if wayland && installed("wl-copy") && installed("wl-paste") {
             Some(Self::Wayland)
-        } else if env::var_os("DISPLAY").is_some() && installed("xclip") {
+        } else if x11 && installed("xclip") {
             Some(Self::X11)
         } else {
             None
@@ -123,12 +195,12 @@ impl Clipboard {
     pub async fn read(self) -> Result<String> {
         let mut command = match self {
             Self::Wayland => {
-                let mut cmd = Command::new("wl-paste");
+                let mut cmd = backend_command(self, "wl-paste");
                 cmd.args(["--no-newline", "--type", "text"]);
                 cmd
             }
             Self::X11 => {
-                let mut cmd = Command::new("xclip");
+                let mut cmd = backend_command(self, "xclip");
                 cmd.args(["-selection", "clipboard", "-o"]);
                 cmd
             }
@@ -168,12 +240,12 @@ impl Clipboard {
     async fn write_bytes(self, mime: &str, data: &[u8]) -> Result<()> {
         let mut command = match self {
             Self::Wayland => {
-                let mut cmd = Command::new("wl-copy");
+                let mut cmd = backend_command(self, "wl-copy");
                 cmd.args(["--type", mime]);
                 cmd
             }
             Self::X11 => {
-                let mut cmd = Command::new("xclip");
+                let mut cmd = backend_command(self, "xclip");
                 cmd.args(["-selection", "clipboard", "-t", mime, "-i"]);
                 cmd
             }
@@ -198,7 +270,7 @@ impl Clipboard {
 
 async fn x11_password_present() -> bool {
     let result = timeout(Duration::from_secs(2), async {
-        let mut child = Command::new("xclip")
+        let mut child = backend_command(Clipboard::X11, "xclip")
             .args(["-selection", "clipboard", "-t", "TARGETS", "-o"])
             .kill_on_drop(true)
             .stdin(Stdio::null())
@@ -388,7 +460,7 @@ async fn process_watch_record(state: &Arc<State>, record: WatchRecord) {
 
 async fn watch(state: &Arc<State>) {
     loop {
-        let child = Command::new("wl-paste")
+        let child = backend_command(Clipboard::Wayland, "wl-paste")
             .args(["--no-newline", "--watch", "sh", "-c", WATCH_SCRIPT])
             .kill_on_drop(true)
             .stdin(Stdio::null())
@@ -827,6 +899,20 @@ mod tests {
                 text: "x".to_owned(),
                 password: true
             }]
+        );
+    }
+
+    #[test]
+    fn finds_wayland_socket_without_environment() {
+        let directory = tempfile::tempdir().unwrap();
+        assert_eq!(wayland_display_in(directory.path()), None);
+        std::fs::write(directory.path().join("wayland-0.lock"), b"").unwrap();
+        assert_eq!(wayland_display_in(directory.path()), None);
+        let _listener =
+            std::os::unix::net::UnixListener::bind(directory.path().join("wayland-7")).unwrap();
+        assert_eq!(
+            wayland_display_in(directory.path()),
+            Some("wayland-7".to_owned())
         );
     }
 }
