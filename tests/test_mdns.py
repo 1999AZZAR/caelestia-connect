@@ -6,7 +6,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from caelestia_connect import mdns  # noqa: E402
+from caelestia_connect import mdns
 
 PHONE_ID = "0123456789abcdef0123456789abcdef"
 DESKTOP_ID = "fedcba9876543210fedcba9876543210"

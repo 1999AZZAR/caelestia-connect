@@ -18,10 +18,6 @@ GAP = 4.0  # Tokens.spacing.extraSmall
 INNER_RADIUS = 2.0  # Tokens.rounding.extraSmall / 2
 
 
-def _blend(a, b, t: float) -> tuple[float, float, float, float]:
-    return tuple(a[i] * (1 - t) + b[i] * t for i in range(3)) + (a[3],)
-
-
 def _rounded_rect(cr, x: float, y: float, w: float, h: float, tl: float, tr: float, br: float, bl: float) -> None:
     if w <= 0 or h <= 0:
         return
@@ -39,7 +35,30 @@ def _lerp(a: float, b: float, t: float) -> float:
     return a + (b - a) * t
 
 
-class Slider(Gtk.DrawingArea):
+class Animated(Gtk.DrawingArea):
+    """Runs _tick() once per frame only while it returns True, so an idle widget lets the frame clock sleep."""
+
+    def __init__(self, **kwargs) -> None:
+        super().__init__(**kwargs)
+        self._ticking = False
+        self._last = time.monotonic()
+        self.connect("map", lambda *_: self.animate())
+
+    def animate(self) -> None:
+        if not self._ticking:
+            self._ticking = True
+            self._last = time.monotonic()
+            self.add_tick_callback(self._frame)
+
+    def _frame(self, widget, clock) -> bool:
+        self._ticking = self._tick(widget, clock)
+        return self._ticking
+
+    def _tick(self, widget, clock) -> bool:
+        raise NotImplementedError
+
+
+class Slider(Animated):
     """Material 3 expressive slider as drawn by the shell.
 
     track: bar thickness (24 in settings rows, 12 for the media progress), radius: outer corners,
@@ -75,19 +94,17 @@ class Slider(Gtk.DrawingArea):
         self.on_change = on_change
         self.on_release = on_release
         self.value = 0.0
-        self.animate_wave = False
+        self._animate_wave = False
         self.dragging = False
         self.drag_value = 0.0
         self._shown = 0.0  # animated position (Behavior on filledWidth)
         self._handle_mult = self._mult_idle
         self._phase = 0.0
-        self._last = time.monotonic()
         self._drag_start_x = 0.0
         self._drag_start_value = 0.0
         self._moved = False
         self.set_cursor(Gdk.Cursor.new_from_name("pointer"))
         self.set_draw_func(self._draw)
-        self.add_tick_callback(self._tick)
         drag = Gtk.GestureDrag()
         drag.connect("drag-begin", self._begin)
         drag.connect("drag-update", self._update)
@@ -104,6 +121,17 @@ class Slider(Gtk.DrawingArea):
         self.value = min(1.0, max(0.0, float(value)))
         if not animate:
             self._shown = self.value
+        self.animate()
+        self.queue_draw()
+
+    @property
+    def animate_wave(self) -> bool:
+        return self._animate_wave
+
+    @animate_wave.setter
+    def animate_wave(self, on: bool) -> None:
+        self._animate_wave = bool(on)
+        self.animate()
         self.queue_draw()
 
     @property
@@ -122,6 +150,7 @@ class Slider(Gtk.DrawingArea):
         self._drag_start_x = x
         self._drag_start_value = self.value
         self.drag_value = self.value
+        self.animate()
 
     def _update(self, _g, ox, _oy) -> None:
         if not self.dragging:
@@ -130,6 +159,7 @@ class Slider(Gtk.DrawingArea):
             self._moved = True
         self.drag_value = min(1.0, max(0.0, self._drag_start_value + ox / self.get_width()))
         self._shown = self.drag_value
+        self.queue_draw()
         if self.on_change:
             self.on_change(self.drag_value)
 
@@ -142,6 +172,8 @@ class Slider(Gtk.DrawingArea):
         self.value = final
         if self._moved:
             self._shown = final  # a click instead animates towards the new position
+        self.animate()
+        self.queue_draw()
         if self.on_release:
             self.on_release(final)
         elif self.on_change:
@@ -172,14 +204,14 @@ class Slider(Gtk.DrawingArea):
         now = time.monotonic()
         dt, self._last = now - self._last, now
         if not self.get_mapped():
-            return True
+            return False
         target = self.shown_value
         mult = self._mult_pressed if self.dragging else self._mult_idle
         if not self.get_settings().get_property("gtk-enable-animations"):
             if self._shown != target or self._handle_mult != mult:
                 self._shown, self._handle_mult = target, mult
                 self.queue_draw()
-            return True
+            return False
         redraw = False
         if abs(self._shown - target) > 1e-4:
             self._shown += (target - self._shown) * min(1.0, dt * 12)
@@ -192,7 +224,7 @@ class Slider(Gtk.DrawingArea):
             redraw = True
         if redraw:
             self.queue_draw()
-        return True
+        return redraw
 
     def _draw(self, _area, cr, width: int, height: int) -> None:
         enabled = self.get_sensitive()
@@ -248,7 +280,7 @@ class Slider(Gtk.DrawingArea):
                 cr.fill()
 
 
-class Switch(Gtk.DrawingArea):
+class Switch(Animated):
     """Apple HIG switch: capsule track, pure white round knob with subtle dual drop shadow."""
 
     __gtype_name__ = "CaelestiaSwitch"
@@ -269,21 +301,14 @@ class Switch(Gtk.DrawingArea):
         self._active = bool(active)
         self._pos = 1.0 if active else 0.0  # animated thumb position 0..1
         self._pressed = False
-        self._hover = False
         self._stretch = 0.0
-        self._last = time.monotonic()
         self.set_cursor(Gdk.Cursor.new_from_name("pointer"))
         self.set_draw_func(self._draw)
-        self.add_tick_callback(self._tick)
         click = Gtk.GestureClick()
         click.connect("pressed", lambda *_: self._set_pressed(True))
         click.connect("released", self._released)
         click.connect("stopped", lambda *_: self._set_pressed(False))
         self.add_controller(click)
-        motion = Gtk.EventControllerMotion()
-        motion.connect("enter", lambda *_: self._set_hover(True))
-        motion.connect("leave", lambda *_: self._set_hover(False))
-        self.add_controller(motion)
         keys = Gtk.EventControllerKey()
         keys.connect("key-pressed", self._key)
         self.add_controller(keys)
@@ -300,6 +325,7 @@ class Switch(Gtk.DrawingArea):
         if value != self._active:
             self._active = value
             self._update_state()
+            self.animate()
             self.queue_draw()
 
     def get_active(self) -> bool:
@@ -323,14 +349,11 @@ class Switch(Gtk.DrawingArea):
 
     def _set_pressed(self, pressed: bool) -> None:
         self._pressed = pressed
-        self.queue_draw()
-
-    def _set_hover(self, hover: bool) -> None:
-        self._hover = hover
+        self.animate()
         self.queue_draw()
 
     def _released(self, gesture, _n, x, y) -> None:
-        self._pressed = False
+        self._set_pressed(False)
         if 0 <= x <= self.get_width() and 0 <= y <= self.get_height():
             self.toggle()
         gesture.set_state(Gtk.EventSequenceState.CLAIMED)
@@ -358,7 +381,7 @@ class Switch(Gtk.DrawingArea):
             redraw = True
         if redraw:
             self.queue_draw()
-        return True
+        return redraw
 
     def _draw(self, _area, cr, width: int, height: int) -> None:
         enabled = self.get_sensitive()

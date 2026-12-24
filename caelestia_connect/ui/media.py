@@ -12,7 +12,7 @@ from gi.repository import Gdk, GdkPixbuf, GLib, Gtk
 
 from ..i18n import _
 from . import widgets as w
-from .controls import Slider
+from .controls import Animated, Slider
 
 BARS = 45
 COOKIE_LOBES = 9
@@ -23,7 +23,7 @@ def _cookie_radius(angle: float, radius: float, rotation: float) -> float:
     return radius * (1 - COOKIE_DEPTH + COOKIE_DEPTH * math.cos(COOKIE_LOBES * (angle - rotation)))
 
 
-class CoverVisualiser(Gtk.DrawingArea):
+class CoverVisualiser(Animated):
     """Album art clipped to Material's 9-sided cookie, surrounded by animated bars."""
 
     def __init__(self, theme, size: int = 216, cover: int = 148) -> None:
@@ -32,12 +32,19 @@ class CoverVisualiser(Gtk.DrawingArea):
         self.cover = cover
         self.pixbuf: GdkPixbuf.Pixbuf | None = None
         self.path = ""
-        self.playing = False
+        self._playing = False
         self.levels = [0.02] * BARS
         self.rotation = 0.0
-        self._last = time.monotonic()
         self.set_draw_func(self._draw)
-        self.add_tick_callback(self._tick)
+
+    @property
+    def playing(self) -> bool:
+        return self._playing
+
+    @playing.setter
+    def playing(self, on: bool) -> None:
+        self._playing = bool(on)
+        self.animate()
 
     def set_art(self, path: str) -> None:
         if path == self.path:
@@ -58,7 +65,7 @@ class CoverVisualiser(Gtk.DrawingArea):
         now = time.monotonic()
         dt, self._last = now - self._last, now
         if not self.get_mapped() or not self.get_settings().get_property("gtk-enable-animations"):
-            return True
+            return False
         changed = False
         for i in range(BARS):
             if self.playing:
@@ -77,7 +84,7 @@ class CoverVisualiser(Gtk.DrawingArea):
             changed = True
         if changed:
             self.queue_draw()
-        return True
+        return changed
 
     def _cookie(self, cr, cx: float, cy: float, radius: float) -> None:
         steps = 180

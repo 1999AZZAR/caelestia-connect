@@ -6,8 +6,8 @@ from unittest.mock import Mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from caelestia_connect.packet import Packet  # noqa: E402
-from caelestia_connect.plugins import sms  # noqa: E402
+from caelestia_connect.packet import Packet
+from caelestia_connect.plugins import sms
 
 
 def test_replayed_sms_packets_do_not_rewrite_cache_or_rebuild_status(tmp_path, monkeypatch):

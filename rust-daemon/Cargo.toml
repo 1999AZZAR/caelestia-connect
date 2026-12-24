@@ -25,3 +25,8 @@ tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process"
 tokio-openssl = "0.6"
 unicode-normalization = { version = "0.1", default-features = false }
 xkbcommon = { version = "0.8", default-features = false }
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true

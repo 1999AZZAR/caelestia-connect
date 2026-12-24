@@ -2972,7 +2972,7 @@ else:
     return state, type_file, targets, tools
 
 
-def run_wayland_isolated(binary: Path, root: Path, check_gtk: bool) -> None:
+def run_wayland_isolated(binary: Path, root: Path) -> None:
     os.environ.update(
         XDG_CONFIG_HOME=str(root / "config"),
         XDG_CACHE_HOME=str(root / "cache"),
@@ -3412,7 +3412,7 @@ def main() -> int:
         run_isolated(binary, args.isolated, args.gtk)
         return 0
     if args.wayland_isolated:
-        run_wayland_isolated(binary, args.wayland_isolated, args.gtk)
+        run_wayland_isolated(binary, args.wayland_isolated)
         return 0
     with tempfile.TemporaryDirectory(prefix="cc-rust-", dir="/tmp") as directory:
         root = Path(directory)

@@ -11,9 +11,9 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from caelestia_connect import bluetooth, crypto  # noqa: E402
-from caelestia_connect.packet import Packet, Payload  # noqa: E402
-from fake_android import make_identity  # noqa: E402
+from caelestia_connect import bluetooth, crypto
+from caelestia_connect.packet import Packet, Payload
+from fake_android import make_identity
 
 
 async def pair() -> tuple[bluetooth.Multiplexer, bluetooth.Channel, bluetooth.Multiplexer, bluetooth.Channel]:

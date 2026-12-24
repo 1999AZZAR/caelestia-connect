@@ -21,7 +21,7 @@ LANG = _language()
 _catalog: dict[str, str] = {}
 
 if LANG.startswith("pt"):
-    from .locale_pt_br import CATALOG as _catalog  # noqa: F811
+    from .locale_pt_br import CATALOG as _catalog
 
 
 def _(text: str) -> str:

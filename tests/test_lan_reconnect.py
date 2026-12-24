@@ -13,7 +13,7 @@ from gi.events import GLibEventLoopPolicy
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from caelestia_connect import lan  # noqa: E402
+from caelestia_connect import lan
 
 OWN_ID = "a" * 32
 PHONE_ID = "b" * 32

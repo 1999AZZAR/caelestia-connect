@@ -7,8 +7,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from caelestia_connect.plugins import shareinputdevices  # noqa: E402
-from caelestia_connect.plugins.shareinputdevices import ShareInputDevicesPlugin  # noqa: E402
+from caelestia_connect.plugins import shareinputdevices
+from caelestia_connect.plugins.shareinputdevices import ShareInputDevicesPlugin
 
 
 class FakeCapture:

@@ -29,8 +29,8 @@ def main() -> int:
         DBUS_SESSION_BUS_ADDRESS=os.environ.get("DBUS_SESSION_BUS_ADDRESS", "unix:path=/run/user/1000/bus"),
     )
     os.environ.update(env)
-    from caelestia_connect import config  # noqa: E402  (paths depend on env)
-    from caelestia_connect.cli import Client  # noqa: E402
+    from caelestia_connect import config
+    from caelestia_connect.cli import Client
 
     with open(base / "daemon.log", "w") as log:
         daemon = subprocess.Popen(

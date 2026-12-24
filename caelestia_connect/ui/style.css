@@ -73,13 +73,6 @@ window.caelestia {
   color: #%(onSurfaceVariant)s;
   letter-spacing: 0.6px;
 }
-.section-title {
-  font-size: 11px;
-  font-weight: 700;
-  text-transform: uppercase;
-  letter-spacing: 0.6px;
-  color: #%(onSurfaceVariant)s;
-}
 .dim { color: #%(onSurfaceVariant)s; }
 .primary-text { color: #%(primary)s; }
 .error-text { color: #%(error)s; }
@@ -271,7 +264,7 @@ button.tonal:hover {
   background-color: alpha(#%(onSurface)s, 0.13);
   border-color: alpha(#ffffff, 0.16);
 }
-button.destructive-action, button.danger {
+button.destructive-action {
   background-color: alpha(#%(error)s, 0.16);
   background-image: linear-gradient(180deg, alpha(#ffffff, 0.08), alpha(#ffffff, 0));
   color: #%(error)s;
@@ -283,7 +276,7 @@ button.destructive-action, button.danger {
   font-size: 13px;
   box-shadow: inset 0 1px 0 0 alpha(#ffffff, 0.12);
 }
-button.destructive-action:hover, button.danger:hover {
+button.destructive-action:hover {
   background-color: alpha(#%(error)s, 0.25);
   border-color: alpha(#%(error)s, 0.40);
 }
@@ -357,20 +350,19 @@ list.boxed-list.plugin-options > row {
   min-height: 42px;
 }
 row.c-row .title { font-size: 13px; font-weight: 500; }
-.c-value { font-size: 12px; color: #%(onSurfaceVariant)s; }
 
 row.expander list.nested { background-color: alpha(#%(surfaceContainerLow)s, 0.60); }
 button.expand-arrow { min-width: 28px; min-height: 28px; margin-right: 2px; }
 button.expand-arrow .material-icon { transition: transform 200ms cubic-bezier(0.2, 0, 0, 1); }
 button.expand-arrow.expanded .material-icon { transform: rotate(180deg); }
 
-viewswitcher, .view-switcher {
+viewswitcher {
   background-color: alpha(#%(onSurface)s, 0.06);
   border-radius: 11px;
   padding: 3px;
   margin: 3px 0;
 }
-viewswitcher button, .view-switcher button {
+viewswitcher button{
   border-radius: 8px;
   padding: 4px 12px;
   min-height: 30px;
@@ -381,11 +373,11 @@ viewswitcher button, .view-switcher button {
   border: 1px solid transparent;
   box-shadow: none;
 }
-viewswitcher button:hover, .view-switcher button:hover {
+viewswitcher button:hover{
   color: #%(onSurface)s;
   background-color: alpha(#%(onSurface)s, 0.06);
 }
-viewswitcher button:checked, .view-switcher button:checked {
+viewswitcher button:checked{
   background-color: alpha(#%(primary)s, 0.13);
   color: #%(onSurface)s;
   font-weight: 650;
