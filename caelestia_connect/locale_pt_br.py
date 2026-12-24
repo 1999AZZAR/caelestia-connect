@@ -324,7 +324,7 @@ CATALOG: dict[str, str] = {
     "Or send a whole text at once": "Ou envie um texto inteiro de uma vez",
     "Keyboard active on the device": "Teclado ativo no dispositivo",
     "Keyboard not active on the device": "Teclado inativo no dispositivo",
-    'Drag to move the device\'s pointer, click to tap, scroll to scroll. Requires the "Remote control" accessibility permission of KDE Connect on the phone.': 'Arraste para mover o ponteiro do dispositivo, clique para tocar e role para rolar. Requer a permissão de acessibilidade "Controle remoto" do KDE Connect no celular.',
+    'Move the mouse over the pad to move the device\'s pointer, click to tap, scroll to scroll. Requires the "Remote control" accessibility permission of KDE Connect on the phone.': 'Passe o mouse sobre o painel para mover o ponteiro do dispositivo, clique para tocar e role para rolar. Requer a permissão de acessibilidade "Controle remoto" do KDE Connect no celular.',
     'Click the field below and type: keys are sent to the device as you press them. On the phone, select "KDE Connect remote keyboard" as the input method.': 'Clique no campo abaixo e digite: as teclas são enviadas ao dispositivo enquanto você digita. No celular, selecione "Teclado remoto do KDE Connect" como método de entrada.',
     "Wants to pair": "Quer parear",
     "Waiting for the device…": "Aguardando o dispositivo…",

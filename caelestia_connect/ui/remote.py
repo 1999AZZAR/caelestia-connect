@@ -36,10 +36,10 @@ class RemoteView(Gtk.ScrolledWindow):
         self.app = app
         self.page = page
         self.device: dict = {}
-        self._last = (0.0, 0.0)
+        self._last: tuple[float, float] | None = None
+        self._press = (0.0, 0.0)
         self._pending = [0.0, 0.0]
         self._flush_id = 0
-        self._dragged = False
 
         clamp = Adw.Clamp(maximum_size=760)
         box = Gtk.Box(
@@ -58,7 +58,7 @@ class RemoteView(Gtk.ScrolledWindow):
         self.pointer_card.append(
             w.label(
                 _(
-                    "Drag to move the device's pointer, click to tap, scroll to scroll. "
+                    "Move the mouse over the pad to move the device's pointer, click to tap, scroll to scroll. "
                     'Requires the "Remote control" accessibility permission of KDE Connect on the phone.'
                 ),
                 wrap=True,
@@ -72,12 +72,13 @@ class RemoteView(Gtk.ScrolledWindow):
         icon.set_hexpand(True)
         icon.set_opacity(0.25)
         self.pad.append(icon)
-        drag = Gtk.GestureDrag()
-        drag.connect("drag-begin", self._drag_begin)
-        drag.connect("drag-update", self._drag_update)
-        drag.connect("drag-end", self._drag_end)
-        self.pad.add_controller(drag)
+        motion = Gtk.EventControllerMotion()
+        motion.connect("enter", self._enter)
+        motion.connect("motion", self._motion)
+        motion.connect("leave", self._leave)
+        self.pad.add_controller(motion)
         click = Gtk.GestureClick(button=0)
+        click.connect("pressed", self._pressed)
         click.connect("released", self._click)
         self.pad.add_controller(click)
         scroll = Gtk.EventControllerScroll(flags=Gtk.EventControllerScrollFlags.BOTH_AXES)
@@ -140,20 +141,29 @@ class RemoteView(Gtk.ScrolledWindow):
         if self.device:
             self.app.plugin(self.device["id"], "remotecontrol", "command", body=body)
 
-    def _drag_begin(self, _g, x, y) -> None:
-        self._last = (0.0, 0.0)
-        self._dragged = False
+    def _enter(self, _c, x, y) -> None:
+        # Start from where the cursor came in, so entering never makes the pointer jump.
+        self._last = (x, y)
         self.pad.add_css_class("active")
 
-    def _drag_update(self, _g, ox, oy) -> None:
-        dx, dy = ox - self._last[0], oy - self._last[1]
-        self._last = (ox, oy)
-        if abs(ox) + abs(oy) > 4:
-            self._dragged = True
+    def _motion(self, _c, x, y) -> None:
+        last, self._last = self._last, (x, y)
+        if last is None:
+            return
+        dx, dy = x - last[0], y - last[1]
+        if not (dx or dy):
+            return
         self._pending[0] += dx * SENSITIVITY
         self._pending[1] += dy * SENSITIVITY
         if not self._flush_id:
             self._flush_id = GLib.timeout_add(16, self._flush)
+
+    def _leave(self, _c) -> None:
+        self._last = None
+        self.pad.remove_css_class("active")
+
+    def _pressed(self, _gesture, _n_press, x, y) -> None:
+        self._press = (x, y)
 
     def _flush(self) -> bool:
         self._flush_id = 0
@@ -163,11 +173,9 @@ class RemoteView(Gtk.ScrolledWindow):
             self.app.plugin(self.device["id"], "remotecontrol", "move", dx=dx, dy=dy)
         return False
 
-    def _drag_end(self, *_a) -> None:
-        self.pad.remove_css_class("active")
-
-    def _click(self, gesture, n_press, _x, _y) -> None:
-        if self._dragged:
+    def _click(self, gesture, n_press, x, y) -> None:
+        # Holding the button while moving only moves the pointer; it is not a tap.
+        if abs(x - self._press[0]) + abs(y - self._press[1]) > 4:
             return
         button = gesture.get_current_button()
         if button == 3:
