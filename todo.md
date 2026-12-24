@@ -55,7 +55,7 @@ The counts follow the Python plugin registry. Check a plugin when its tracked wo
 
 ## Partial ports
 
-- [ ] `android` · Port the system-wide virtual webcam through `v4l2loopback`. Screen mirroring, in-place screen power, and camera preview already work in Rust. Front-camera mirroring is optional and starts off for each preview.
+- [ ] `android` · Port the system-wide virtual webcam through `v4l2loopback`. Screen mirroring, in-place screen power, and camera preview already work in Rust. Mirroring the front or rear preview is optional and starts off for each preview.
 
 ## Python-only plugins
 

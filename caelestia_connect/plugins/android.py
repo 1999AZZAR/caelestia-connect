@@ -374,7 +374,7 @@ class AndroidPlugin(Plugin):
                         await android.stop_tool(process)
                     angle = (wanted, facing)
                     # scrcpy flips before rotating. Reverse the rotation to mirror the upright view.
-                    display = f"flip{(-wanted) % 360}" if mirror and facing == "front" else str(wanted)
+                    display = f"flip{(-wanted) % 360}" if mirror else str(wanted)
                     process = await android.start_tool(
                         "scrcpy", "--serial", serial, "--video-source=camera", f"--camera-facing={facing}",
                         "--no-audio", "--max-size=1280", f"--display-orientation={display}",

@@ -66,8 +66,7 @@ def show(app, window, device: dict, camera: bool = False) -> None:
             settings = next((p.get("values") or {} for p in device["plugins"] if p["id"] == "android"), {})
             facing.set_selected(1 if settings.get("facing") == "back" else 0)
             group.add(facing)
-            mirror = Adw.SwitchRow(title=_("Mirror preview"), visible=facing.get_selected() == 0)
-            facing.connect("notify::selected", lambda row, _prop: mirror.set_visible(row.get_selected() == 0))
+            mirror = Adw.SwitchRow(title=_("Mirror preview"))
             group.add(mirror)
         dialog.set_extra_child(group)
 
@@ -95,7 +94,7 @@ def show(app, window, device: dict, camera: bool = False) -> None:
                     "camera",
                     serial=chosen,
                     facing=lens,
-                    mirror=lens == "front" and mirror.get_active(),
+                    mirror=mirror.get_active(),
                     callback=report,
                 )
             else:

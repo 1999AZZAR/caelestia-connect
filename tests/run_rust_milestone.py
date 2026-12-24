@@ -1334,7 +1334,7 @@ async def check_android(client, peer, wait_for_device, root, gtk_action):
         await asyncio.sleep(0.1)
     assert await action("camera", facing="back", mirror=True) == {}
     rear = scrcpy()[-1]
-    assert "--camera-facing=back" in rear and "--display-orientation=180" in rear
+    assert "--camera-facing=back" in rear and "--display-orientation=flip180" in rear
     assert await client.call("device.setPluginEnabled", device=peer.device_id, plugin="android", enabled=False)
     deadline = time.monotonic() + 5
     while Path(f"/proc/{rear.rsplit('pid=', 1)[1]}").exists():
@@ -1342,7 +1342,7 @@ async def check_android(client, peer, wait_for_device, root, gtk_action):
         await asyncio.sleep(0.1)
     assert await client.call("device.setPluginEnabled", device=peer.device_id, plugin="android", enabled=True)
     await shown(preview=False)
-    print("PASS Rust wireless debugging, optional front camera mirroring, rotation, and cleanup", flush=True)
+    print("PASS Rust wireless debugging, optional camera mirroring, rotation, and cleanup", flush=True)
 
 
 async def check_file_sharing(client, peer):
@@ -3304,7 +3304,7 @@ def run_gtk(device_id: str, action: str) -> int:
                         mirror = next(row for row in rows if isinstance(row, Adw.SwitchRow))
                         assert mirror.get_visible() and not mirror.get_active()
                         lens.set_selected(1)
-                        assert not mirror.get_visible()
+                        assert mirror.get_visible()
                         lens.set_selected(0)
                         assert mirror.get_visible()
                         mirror.set_active(True)

@@ -148,13 +148,21 @@ def test_mirroring() -> None:
     asyncio.run(run())
 
 
-@pytest.mark.parametrize(("mirror", "portrait", "landscape"), [(False, "270", "180"), (True, "flip90", "flip180")])
-def test_camera_preview_turns_with_the_phone(mirror, portrait, landscape) -> None:
+@pytest.mark.parametrize(
+    ("facing", "mirror", "portrait", "landscape"),
+    [
+        ("front", False, "270", "180"),
+        ("front", True, "flip90", "flip180"),
+        ("back", False, "90", "180"),
+        ("back", True, "flip270", "flip180"),
+    ],
+)
+def test_camera_preview_turns_with_the_phone(facing, mirror, portrait, landscape) -> None:
     async def run():
         adb_state(devices={"ZY22": "device"}, names={"ZY22": "Pixel 9"}, rotation=0)
         p = plugin()
-        assert await p.camera(facing="front", mirror=mirror) == {}
-        assert p.setting("facing") == "front" and p.state()["preview"]
+        assert await p.camera(facing=facing, mirror=mirror) == {}
+        assert p.setting("facing") == facing and p.state()["preview"]
         first = calls("scrcpy")[-1]
         assert "--video-source=camera" in first and f"--display-orientation={portrait}" in first, first
         state = json.loads((TMP / "adb.json").read_text())
@@ -200,7 +208,7 @@ def test_camera_preview_retries_while_the_camera_is_closing() -> None:
         p = plugin()
         assert await p.camera(facing="back", mirror=True) == {}
         assert len(calls("scrcpy")) == 2 and p.state()["preview"]
-        assert "--display-orientation=90" in calls("scrcpy")[-1]
+        assert "--display-orientation=flip270" in calls("scrcpy")[-1]
         await p.stop_camera()
 
     asyncio.run(run())

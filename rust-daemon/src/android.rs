@@ -381,7 +381,7 @@ async fn camera_child(
     angle: u16,
     mirror: bool,
 ) -> Result<Child> {
-    let display = if mirror && facing == "front" {
+    let display = if mirror {
         // scrcpy flips before rotating. Reverse the rotation to mirror the upright view.
         format!("flip{}", (360 - angle) % 360)
     } else {
