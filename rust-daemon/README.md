@@ -11,7 +11,7 @@ After a LAN link drops, Rust retries the last authenticated address and TCP port
 From the repository root:
 
 ```sh
-nix develop path:./rust-daemon -c cargo build --locked --manifest-path rust-daemon/Cargo.toml
+nix develop ./rust-daemon -c cargo build --locked --manifest-path rust-daemon/Cargo.toml
 python3 tests/run_rust_milestone.py
 xvfb-run -a python3 tests/run_rust_milestone.py --gtk
 ```
