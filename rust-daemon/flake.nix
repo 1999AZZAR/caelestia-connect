@@ -9,7 +9,7 @@
       in {
         default = pkgs.rustPlatform.buildRustPackage {
           pname = "caelestia-connectd-rust";
-          version = "1.3.1";
+          version = "1.3.2";
           src = pkgs.lib.cleanSource ./.;
           cargoLock.lockFile = ./Cargo.lock;
           nativeBuildInputs = [ pkgs.pkg-config ];
